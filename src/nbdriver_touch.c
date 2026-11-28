@@ -97,6 +97,12 @@ static bool nbdriver_touch_candidate(struct input_dev *dev)
 {
 	if (!dev || !test_bit(EV_ABS, dev->evbit))
 		return false;
+	/* Indirect multitouch pads expose the same MT axes as a panel.
+	 * They must not claim the screen snapshot or UI capture backend.
+	 * Keep legacy panels without property bits supported. */
+	if (test_bit(INPUT_PROP_POINTER, dev->propbit) &&
+	    !test_bit(INPUT_PROP_DIRECT, dev->propbit))
+		return false;
 	if (test_bit(ABS_MT_POSITION_X, dev->absbit) &&
 	    test_bit(ABS_MT_POSITION_Y, dev->absbit))
 		return true;
