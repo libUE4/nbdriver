@@ -32,6 +32,7 @@
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <linux/version.h>
 #include <asm/esr.h>
 #include <asm/compat.h>
 #include <asm/ptrace.h>
@@ -47,8 +48,20 @@
 static_assert(sizeof(struct nbdriver_hwbp_request) == 128);
 static_assert(sizeof(struct nbdriver_hwbp_record) == 320);
 
+/* The debug ABI uses a 32-bit ESR on Android 5.x and a 64-bit ESR on
+ * Android 6.x+. Keep this selection tied to the kernel UAPI version rather
+ * than a private hook structure: 6.18 no longer exposes struct step_hook.
+ * A register-compatible but differently typed callback still fails CFI when
+ * the first debug exception is dispatched.
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+typedef unsigned int hwb_esr_t;
+#else
+typedef unsigned long hwb_esr_t;
+#endif
+
 struct hwb_fault_info {
-    int (*fn)(unsigned long, unsigned long, struct pt_regs *);
+    int (*fn)(unsigned long, hwb_esr_t, struct pt_regs *);
     int sig, code;
     const char *name;
 };
@@ -80,8 +93,8 @@ static atomic64_t hwb_next_handle = ATOMIC64_INIT(0);
 static unsigned int hwb_brps, hwb_wrps, hwb_hw_wrps;
 static struct hwb_fault_info *hwb_faults;
 static int hwb_bp_index = -1, hwb_wp_index = -1;
-static int (*hwb_original_bp)(unsigned long, unsigned long, struct pt_regs *);
-static int (*hwb_original_wp)(unsigned long, unsigned long, struct pt_regs *);
+static int (*hwb_original_bp)(unsigned long, hwb_esr_t, struct pt_regs *);
+static int (*hwb_original_wp)(unsigned long, hwb_esr_t, struct pt_regs *);
 static bool hwb_available, hwb_pm_registered;
 static int hwb_init_error = -EOPNOTSUPP;
 static int hwb_cpuhp = CPUHP_INVALID;
@@ -192,7 +205,7 @@ static void hwb_disarm(struct hwb_point *point, unsigned int slot,
 }
 
 /* Keep retiring entries until all CPU slots and in-flight handlers drain. */
-static int hwb_breakpoint(unsigned long address, unsigned long esr, struct pt_regs *regs)
+static int hwb_breakpoint(unsigned long address, hwb_esr_t esr, struct pt_regs *regs)
 {
     unsigned long irqflags;
     unsigned int slot;
@@ -226,7 +239,7 @@ original:
     return result;
 }
 
-static int hwb_watchpoint(unsigned long fault, unsigned long esr, struct pt_regs *regs)
+static int hwb_watchpoint(unsigned long fault, hwb_esr_t esr, struct pt_regs *regs)
 {
     unsigned long irqflags;
     unsigned int slot, closest = 8, local_brps, local_wrps;
@@ -658,7 +671,7 @@ void nbdriver_hwbp_init(void)
     hwb_init_error = 0;
     hwb_available = true;
     nbdriver_context_init();
-    nbd_info("stage=hwbp status=ready backend=raw_register exec_slots=%u watch_slots=%u mode=capture_once cpu_state=dynamic_percpu slot_policy=target_override\n", hwb_brps, hwb_wrps);
+    nbd_info("stage=hwbp status=ready backend=raw_register exec_slots=%u watch_slots=%u mode=capture_once cpu_state=dynamic_percpu slot_policy=target_override esr_bits=%zu\n", hwb_brps, hwb_wrps, sizeof(hwb_esr_t) * 8);
     return;
 unavailable:
     hwb_init_error = error;
