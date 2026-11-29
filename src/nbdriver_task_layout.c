@@ -7,6 +7,7 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
+#include <linux/slab.h>
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
 #include "nbdriver_log.h"
@@ -15,6 +16,9 @@
 unsigned long nbdriver_task_thread_offset = offsetof(struct task_struct, thread);
 
 struct btf;
+static const struct btf *layout_btf;
+static unsigned int delayed_work_size;
+static unsigned long delayed_timer_offset;
 static s32 (*layout_find)(const struct btf *, const char *, u8);
 static const struct btf_type *(*layout_type)(const struct btf *, u32);
 static const char *(*layout_name)(const struct btf *, u32);
@@ -145,7 +149,99 @@ int nbdriver_task_layout_init(void)
 	    offset > task_type->size || sizeof(struct thread_struct) > task_type->size - offset)
 		return -ELIBBAD;
 	nbdriver_task_thread_offset = offset;
+	layout_btf = btf;
 	nbd_info("stage=task_layout source=kernel_btf status=verified task_size=%u thread_offset=%lu compiled_offset=%lu\n",
 		task_type->size, offset, offsetof(struct task_struct, thread));
 	return 0;
+}
+
+int nbdriver_work_layout_init(void)
+{
+	const struct btf_type *work, *timer, *delayed;
+	unsigned long work_offset, timer_offset;
+	s32 work_id, timer_id, delayed_id;
+	int ret;
+#define WORK_FIELD(name) { #name, offsetof(struct work_struct, name) }
+	const struct layout_field work_fields[] = {
+		WORK_FIELD(data), WORK_FIELD(entry), WORK_FIELD(func),
+#ifdef CONFIG_LOCKDEP
+		WORK_FIELD(lockdep_map),
+#endif
+	};
+#undef WORK_FIELD
+#define TIMER_FIELD(name) { #name, offsetof(struct timer_list, name) }
+	const struct layout_field timer_fields[] = {
+		TIMER_FIELD(entry), TIMER_FIELD(expires), TIMER_FIELD(function), TIMER_FIELD(flags),
+#ifdef CONFIG_LOCKDEP
+		TIMER_FIELD(lockdep_map),
+#endif
+	};
+#undef TIMER_FIELD
+	/* Unknown layouts must fail before any probe, timer or public entry exists. */
+	if (!layout_btf) {
+		nbd_err("stage=work_layout status=unsupported reason=kernel_btf_unavailable\n");
+		return -EOPNOTSUPP;
+	}
+	work_id = find_type(layout_btf, "work_struct");
+	timer_id = find_type(layout_btf, "timer_list");
+	delayed_id = find_type(layout_btf, "delayed_work");
+	if (work_id <= 0 || timer_id <= 0 || delayed_id <= 0)
+		return -ELIBBAD;
+	work = type_by_id(layout_btf, work_id);
+	timer = type_by_id(layout_btf, timer_id);
+	delayed = type_by_id(layout_btf, delayed_id);
+	if (!work || !timer || !delayed || work->size < sizeof(struct work_struct) ||
+	    timer->size != sizeof(struct timer_list) || delayed->size > 4096)
+		return -ELIBBAD;
+	ret = verify_fields(layout_btf, work, work_fields, ARRAY_SIZE(work_fields));
+	if (!ret)
+		ret = verify_fields(layout_btf, timer, timer_fields, ARRAY_SIZE(timer_fields));
+	if (!ret)
+		ret = member_offset(layout_btf, delayed, "work", &work_offset);
+	if (!ret)
+		ret = member_offset(layout_btf, delayed, "timer", &timer_offset);
+	if (ret)
+		return ret;
+	if (work_offset || timer_offset < work->size ||
+	    (timer_offset & (__alignof__(struct timer_list) - 1)) ||
+	    timer_offset > delayed->size || timer->size > delayed->size - timer_offset)
+		return -ELIBBAD;
+	delayed_work_size = delayed->size;
+	delayed_timer_offset = timer_offset;
+	nbd_info("stage=work_layout status=verified backend=kernel_btf work_size=%u delayed_size=%u timer_offset=%lu compiled_timer_offset=%lu\n",
+		 work->size, delayed_work_size, delayed_timer_offset,
+		 offsetof(struct delayed_work, timer));
+	return 0;
+}
+
+int nbdriver_delayed_work_init(struct nbdriver_delayed_work *work, work_func_t callback)
+{
+	void *storage;
+	struct timer_list *timer;
+	if (!work || !callback || work->native || !delayed_work_size)
+		return -EINVAL;
+	storage = kzalloc(delayed_work_size, GFP_KERNEL);
+	if (!storage)
+		return -ENOMEM;
+	/* Only the validated prefix is initialized inline. The kernel's timer
+	 * callback and queue/cancel functions use their own native enclosing offsets. */
+	INIT_WORK((struct work_struct *)storage, callback);
+	timer = (struct timer_list *)((char *)storage + delayed_timer_offset);
+	timer_setup(timer, delayed_work_timer_fn, TIMER_IRQSAFE);
+	work->native = storage;
+	return 0;
+}
+
+bool nbdriver_schedule_delayed_work(struct nbdriver_delayed_work *work, unsigned long delay)
+{
+	return work->native && schedule_delayed_work(work->native, delay);
+}
+
+void nbdriver_delayed_work_destroy(struct nbdriver_delayed_work *work)
+{
+	if (!work->native)
+		return;
+	cancel_delayed_work_sync(work->native);
+	kfree(work->native);
+	work->native = NULL;
 }

@@ -55,6 +55,12 @@ static int __init nbdriver_init(void)
 		goto err_ksym;
 	}
 
+	ret = nbdriver_work_layout_init();
+	if (ret) {
+		nbd_err("stage=module_init dependency=work_layout error=%d\n", ret);
+		goto err_ksym;
+	}
+
 	ret = nbdriver_touch_init();
 	if (ret) {
 		nbd_err("stage=module_init dependency=touch error=%d\n", ret);

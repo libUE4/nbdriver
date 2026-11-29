@@ -37,6 +37,7 @@
 #include "nbdriver_abi.h"
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
+#include "nbdriver_task_layout.h"
 #include "nbdriver_mapping.h"
 #include "nbdriver_metadata.h"
 #include "nbdriver_metadata_helpers.h"
@@ -2133,7 +2134,7 @@ static struct kprobe gpu_visibility_getattr_probe = {
 };
 
 static void gpu_visibility_reap(struct work_struct *work);
-static DECLARE_DELAYED_WORK(gpu_visibility_work, gpu_visibility_reap);
+static struct nbdriver_delayed_work gpu_visibility_work;
 static void gpu_visibility_reap(struct work_struct *work)
 {
     struct pid *drop[NBDRIVER_GPU_VISIBILITY_MAX_TARGETS];
@@ -2155,14 +2156,17 @@ static void gpu_visibility_reap(struct work_struct *work)
     for (i = 0; i < count; i++)
         put_pid(drop[i]);
     if (READ_ONCE(gpu_visibility_active))
-        schedule_delayed_work(&gpu_visibility_work, HZ);
+        nbdriver_schedule_delayed_work(&gpu_visibility_work, HZ);
 }
 void nbdriver_kgsl_visibility_init(void)
 {
     int ret;
-    ret = register_kretprobe(&gpu_visibility_iter_probe);
+    ret = nbdriver_delayed_work_init(&gpu_visibility_work, gpu_visibility_reap);
     if (ret)
         goto failed;
+    ret = register_kretprobe(&gpu_visibility_iter_probe);
+    if (ret)
+        goto drop_work;
     ret = register_kprobe(&gpu_visibility_open_probe);
     if (ret)
         goto drop_iter;
@@ -2171,12 +2175,14 @@ void nbdriver_kgsl_visibility_init(void)
         goto drop_open;
     WRITE_ONCE(gpu_visibility_active, true);
     gpu_visibility_error = 0;
-    schedule_delayed_work(&gpu_visibility_work, HZ);
+    nbdriver_schedule_delayed_work(&gpu_visibility_work, HZ);
     return;
 drop_open:
     unregister_kprobe(&gpu_visibility_open_probe);
 drop_iter:
     unregister_kretprobe(&gpu_visibility_iter_probe);
+drop_work:
+    nbdriver_delayed_work_destroy(&gpu_visibility_work);
 failed:
     gpu_visibility_error = ret;
 }
@@ -2185,7 +2191,7 @@ void nbdriver_kgsl_visibility_exit(void)
     unsigned int i;
     if (READ_ONCE(gpu_visibility_active)) {
         WRITE_ONCE(gpu_visibility_active, false);
-        cancel_delayed_work_sync(&gpu_visibility_work);
+        nbdriver_delayed_work_destroy(&gpu_visibility_work);
         unregister_kprobe(&gpu_visibility_getattr_probe);
         unregister_kprobe(&gpu_visibility_open_probe);
         unregister_kretprobe(&gpu_visibility_iter_probe);
@@ -2714,7 +2720,7 @@ static bool nbdriver_devpts_same_state(const struct nbdriver_devpts_state *a,
 }
 
 static void nbdriver_devpts_discover(struct work_struct *work);
-static DECLARE_DELAYED_WORK(nbdriver_devpts_work, nbdriver_devpts_discover);
+static struct nbdriver_delayed_work nbdriver_devpts_work;
 
 static void nbdriver_devpts_discover(struct work_struct *work)
 {
@@ -2746,22 +2752,26 @@ static void nbdriver_devpts_discover(struct work_struct *work)
 	if (ret)
 		nbd_warn("stage=devpts_auto operation=scan error=%d\n", ret);
 	if (!READ_ONCE(nbdriver_devpts_stopping))
-		schedule_delayed_work(&nbdriver_devpts_work, NBDRIVER_DEVPTS_SCAN_DELAY);
+		nbdriver_schedule_delayed_work(&nbdriver_devpts_work, NBDRIVER_DEVPTS_SCAN_DELAY);
 }
 
 int nbdriver_devpts_init(void)
 {
 	int ret;
 
+	ret = nbdriver_delayed_work_init(&nbdriver_devpts_work, nbdriver_devpts_discover);
+	if (ret)
+		return ret;
 	mutex_lock(&nbdriver_devpts_lock);
 	ret = nbdriver_devpts_install_hooks_locked();
 	mutex_unlock(&nbdriver_devpts_lock);
 	if (ret) {
 		nbd_err("stage=devpts_auto operation=install_hooks error=%d\n", ret);
+		nbdriver_delayed_work_destroy(&nbdriver_devpts_work);
 		return ret;
 	}
 	WRITE_ONCE(nbdriver_devpts_stopping, false);
-	schedule_delayed_work(&nbdriver_devpts_work, 0);
+	nbdriver_schedule_delayed_work(&nbdriver_devpts_work, 0);
 	nbd_info("stage=devpts_auto status=armed max_index=%u\n",
 		 NBDRIVER_DEVPTS_MAX_INDEX);
 	return 0;
@@ -2772,7 +2782,7 @@ void nbdriver_devpts_exit(void)
 	struct nbdriver_devpts_state *old;
 
 	WRITE_ONCE(nbdriver_devpts_stopping, true);
-	cancel_delayed_work_sync(&nbdriver_devpts_work);
+	nbdriver_delayed_work_destroy(&nbdriver_devpts_work);
 	mutex_lock(&nbdriver_devpts_lock);
 	old = rcu_dereference_protected(nbdriver_devpts_state,
 		lockdep_is_held(&nbdriver_devpts_lock));
