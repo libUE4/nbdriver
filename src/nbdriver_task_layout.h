@@ -9,8 +9,15 @@
 
 int nbdriver_task_layout_init(void);
 int nbdriver_work_layout_init(void);
-/* Kernel-owned work/timer offsets may include vendor tail fields. */
-struct nbdriver_delayed_work { struct delayed_work *native; };
+/* Callbacks must ignore their work argument: the no-BTF thread path passes NULL.
+ * No native work, timer or waitqueue object is embedded in that path. */
+struct nbdriver_delayed_work {
+	struct delayed_work *native;
+	struct task_struct *thread;
+	work_func_t callback;
+	unsigned long state, expires;
+	bool pending, stopping;
+};
 int nbdriver_delayed_work_init(struct nbdriver_delayed_work *work, work_func_t callback);
 bool nbdriver_schedule_delayed_work(struct nbdriver_delayed_work *work, unsigned long delay);
 void nbdriver_delayed_work_destroy(struct nbdriver_delayed_work *work);

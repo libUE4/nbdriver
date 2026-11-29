@@ -8,6 +8,9 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/bit_spinlock.h>
+#include <linux/kthread.h>
+#include <linux/wait_bit.h>
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
 #include "nbdriver_log.h"
@@ -19,6 +22,16 @@ struct btf;
 static const struct btf *layout_btf;
 static unsigned int delayed_work_size;
 static unsigned long delayed_timer_offset;
+static bool thread_work_backend;
+static typeof(&kthread_create_on_node) work_kthread_create;
+static typeof(&kthread_stop) work_kthread_stop;
+static typeof(&kthread_should_stop) work_kthread_should_stop;
+static typeof(&wake_up_process) work_wake_up_process;
+static typeof(&out_of_line_wait_on_bit_timeout) work_wait_on_bit_timeout;
+static typeof(&bit_wait_timeout) work_bit_wait_timeout;
+static typeof(&wake_up_bit) work_wake_up_bit;
+#define NBD_WORK_WAIT 0
+#define NBD_WORK_LOCK 1
 static s32 (*layout_find)(const struct btf *, const char *, u8);
 static const struct btf_type *(*layout_type)(const struct btf *, u32);
 static const char *(*layout_name)(const struct btf *, u32);
@@ -155,6 +168,105 @@ int nbdriver_task_layout_init(void)
 	return 0;
 }
 
+static int work_thread(void *argument);
+
+static noinline struct task_struct *NBDRIVER_NO_CFI
+work_create_thread(struct nbdriver_delayed_work *work)
+{
+	return work_kthread_create(work_thread, work, NUMA_NO_NODE, "nbdriver_work");
+}
+
+static noinline int NBDRIVER_NO_CFI work_stop_thread(struct task_struct *thread)
+{
+	return work_kthread_stop(thread);
+}
+
+static noinline bool NBDRIVER_NO_CFI work_should_stop(void)
+{
+	return work_kthread_should_stop();
+}
+
+static noinline void NBDRIVER_NO_CFI work_wake_thread(struct task_struct *thread)
+{
+	work_wake_up_process(thread);
+}
+
+static noinline int NBDRIVER_NO_CFI
+work_wait_timeout(struct wait_bit_key *key, int mode)
+{
+	return work_bit_wait_timeout(key, mode);
+}
+
+/* The kernel prepares the task state before this callback. A concurrent stop
+ * either passes this check or wakes that prepared state; it cannot be lost. */
+static int work_wait_action(struct wait_bit_key *key, int mode)
+{
+	return work_should_stop() ? -EINTR : work_wait_timeout(key, mode);
+}
+
+static noinline void NBDRIVER_NO_CFI
+work_wait_bit(struct nbdriver_delayed_work *work, unsigned long timeout)
+{
+	work_wait_on_bit_timeout(&work->state, NBD_WORK_WAIT,
+		work_wait_action, TASK_UNINTERRUPTIBLE, timeout);
+}
+
+static noinline void NBDRIVER_NO_CFI
+work_wake_bit(struct nbdriver_delayed_work *work)
+{
+	/* wake_up_bit uses waitqueue_active and requires a full barrier. */
+	smp_mb();
+	work_wake_up_bit(&work->state, NBD_WORK_WAIT);
+}
+
+static int work_thread(void *argument)
+{
+	struct nbdriver_delayed_work *work = argument;
+	unsigned long timeout, now;
+
+	while (!work_should_stop()) {
+		bit_spin_lock(NBD_WORK_LOCK, &work->state);
+		now = jiffies;
+		if (!work->stopping && work->pending &&
+		    time_after_eq(now, work->expires)) {
+			work->pending = false;
+			bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+			work->callback(NULL);
+			continue;
+		}
+		timeout = !work->stopping && work->pending ?
+			work->expires - now : MAX_JIFFY_OFFSET;
+		/* Set under the same private lock used by queue/stop. The native
+		 * wait-bit helper rechecks this bit after installing its waiter. */
+		set_bit(NBD_WORK_WAIT, &work->state);
+		bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+		work_wait_bit(work, timeout);
+	}
+	return 0;
+}
+
+static int work_thread_backend_init(void)
+{
+#define WORK_SYMBOL(field, name) do { \
+	field = (void *)nbdriver_ksym_lookup_optional(name); \
+	if (!field) { \
+		nbd_err("stage=work_layout backend=kernel_thread missing=%s\n", name); \
+		return -ENOENT; \
+	} \
+} while (0)
+	WORK_SYMBOL(work_kthread_create, "kthread_create_on_node");
+	WORK_SYMBOL(work_kthread_stop, "kthread_stop");
+	WORK_SYMBOL(work_kthread_should_stop, "kthread_should_stop");
+	WORK_SYMBOL(work_wake_up_process, "wake_up_process");
+	WORK_SYMBOL(work_wait_on_bit_timeout, "out_of_line_wait_on_bit_timeout");
+	WORK_SYMBOL(work_bit_wait_timeout, "bit_wait_timeout");
+	WORK_SYMBOL(work_wake_up_bit, "wake_up_bit");
+#undef WORK_SYMBOL
+	thread_work_backend = true;
+	nbd_info("stage=work_layout status=ready backend=kernel_thread reason=kernel_btf_unavailable native_objects=kernel_owned\n");
+	return 0;
+}
+
 int nbdriver_work_layout_init(void)
 {
 	const struct btf_type *work, *timer, *delayed;
@@ -177,11 +289,10 @@ int nbdriver_work_layout_init(void)
 #endif
 	};
 #undef TIMER_FIELD
-	/* Unknown layouts must fail before any probe, timer or public entry exists. */
-	if (!layout_btf) {
-		nbd_err("stage=work_layout status=unsupported reason=kernel_btf_unavailable\n");
-		return -EOPNOTSUPP;
-	}
+	/* Missing BTF selects an object-layout-independent backend. Actual BTF
+	 * mismatches still fail before touch/filter registration. */
+	if (!layout_btf)
+		return work_thread_backend_init();
 	work_id = find_type(layout_btf, "work_struct");
 	timer_id = find_type(layout_btf, "timer_list");
 	delayed_id = find_type(layout_btf, "delayed_work");
@@ -218,7 +329,22 @@ int nbdriver_delayed_work_init(struct nbdriver_delayed_work *work, work_func_t c
 {
 	void *storage;
 	struct timer_list *timer;
-	if (!work || !callback || work->native || !delayed_work_size)
+	struct task_struct *thread;
+	if (!work || !callback || work->native || work->thread)
+		return -EINVAL;
+	work->state = 0;
+	work->pending = false;
+	work->stopping = false;
+	work->callback = callback;
+	if (thread_work_backend) {
+		thread = work_create_thread(work);
+		if (IS_ERR(thread))
+			return PTR_ERR(thread);
+		work->thread = thread;
+		work_wake_thread(thread);
+		return 0;
+	}
+	if (!delayed_work_size)
 		return -EINVAL;
 	storage = kzalloc(delayed_work_size, GFP_KERNEL);
 	if (!storage)
@@ -234,14 +360,39 @@ int nbdriver_delayed_work_init(struct nbdriver_delayed_work *work, work_func_t c
 
 bool nbdriver_schedule_delayed_work(struct nbdriver_delayed_work *work, unsigned long delay)
 {
-	return work->native && schedule_delayed_work(work->native, delay);
+	bool queued = false, wake = false;
+	bit_spin_lock(NBD_WORK_LOCK, &work->state);
+	if (!work->stopping) {
+		if (work->native) {
+			queued = schedule_delayed_work(work->native, delay);
+		} else if (work->thread && !work->pending) {
+			work->expires = jiffies + min(delay, (unsigned long)MAX_JIFFY_OFFSET);
+			work->pending = true;
+			clear_bit(NBD_WORK_WAIT, &work->state);
+			queued = wake = true;
+		}
+	}
+	bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+	if (wake)
+		work_wake_bit(work);
+	return queued;
 }
 
 void nbdriver_delayed_work_destroy(struct nbdriver_delayed_work *work)
 {
-	if (!work->native)
-		return;
-	cancel_delayed_work_sync(work->native);
-	kfree(work->native);
-	work->native = NULL;
+	bit_spin_lock(NBD_WORK_LOCK, &work->state);
+	work->stopping = true;
+	work->pending = false;
+	clear_bit(NBD_WORK_WAIT, &work->state);
+	bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+	if (work->thread) {
+		work_wake_bit(work);
+		work_stop_thread(work->thread);
+		work->thread = NULL;
+	}
+	if (work->native) {
+		cancel_delayed_work_sync(work->native);
+		kfree(work->native);
+		work->native = NULL;
+	}
 }
