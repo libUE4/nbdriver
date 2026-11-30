@@ -54,6 +54,12 @@ static bool context_has_ready(struct file *owner)
 }
 static int (*context_task_work)(struct task_struct *, struct callback_head *, enum task_work_notify_mode);
 static void (*context_flush_fp)(void);
+static void (*context_preserve_fp)(void);
+static void (*context_update_fp)(const struct user_fpsimd_state *);
+static noinline void NBDRIVER_NO_CFI context_fp_preserve_call(void)
+{ context_preserve_fp(); }
+static noinline void NBDRIVER_NO_CFI context_fp_update_call(const struct user_fpsimd_state *state)
+{ context_update_fp(state); }
 static noinline int NBDRIVER_NO_CFI context_queue_work(struct callback_head *work)
 { return context_task_work(current, work, TWA_RESUME); }
 static noinline void NBDRIVER_NO_CFI flush_fp(void)
@@ -61,15 +67,29 @@ static noinline void NBDRIVER_NO_CFI flush_fp(void)
 static void event_put(struct context_event *event)
 { if (refcount_dec_and_test(&event->refs)) kfree(event); }
 
-static bool fp_usable(void)
+static unsigned int fp_extensions(void)
 {
+    unsigned int mode = 0;
 #ifdef CONFIG_ARM64_SVE
-    if (test_thread_flag(TIF_SVE)) return false;
+    if (test_thread_flag(TIF_SVE)) mode |= 1;
 #endif
 #ifdef CONFIG_ARM64_SME
-    if (test_thread_flag(TIF_SME)) return false;
+    if (test_thread_flag(TIF_SME)) mode |= 2;
 #endif
-    return context_flush_fp != NULL;
+    return mode;
+}
+
+static bool fp_usable(void)
+{
+    return !fp_extensions() && context_flush_fp;
+}
+
+/* These native helpers synchronize the low 128-bit FPSIMD view and merge it
+ * back into the saved SVE image without clearing upper Z lanes or predicates.
+ * Streaming SME remains unsupported; never coerce its state into FPSIMD. */
+static bool fp_sve_usable(void)
+{
+    return fp_extensions() == 1 && context_preserve_fp && context_update_fp;
 }
 
 /* The target task owns these memory ranges at commit time. Register changes
@@ -88,7 +108,7 @@ static int commit_context(struct context_event *event, struct pt_regs *regs)
         ((r->regs.pc & 3) || !access_ok(u64_to_user_ptr(r->regs.pc), 4))) return -EINVAL;
     if ((r->gp_mask & NBDRIVER_CONTEXT_SP) &&
         ((r->regs.sp & 15) || !access_ok(u64_to_user_ptr(r->regs.sp), 16))) return -EINVAL;
-    if (r->fp_mask && (!(event->capture.flags & NBDRIVER_CONTEXT_FP) || !fp_usable()))
+    if (r->fp_mask && !(event->capture.flags & NBDRIVER_CONTEXT_FP))
         return -EOPNOTSUPP;
     for (i = 0; i < r->memory_count; ++i) {
         const struct nbdriver_context_memory *m = &r->memory[i];
@@ -110,11 +130,17 @@ static int commit_context(struct context_event *event, struct pt_regs *regs)
      * live registers since the capture. Preserve all unselected lanes. */
     if (r->fp_mask) {
         preempt_disable();
-        if (!fp_usable()) { preempt_enable(); goto restore; }
-        flush_fp();
-        for (i = 0; i < 32; ++i) if (r->fp_mask & (1U << i))
-            memcpy(&nbdriver_task_thread(current)->uw.fpsimd_state.vregs[i], r->regs.v[i], 16);
-        set_thread_flag(TIF_FOREIGN_FPSTATE);
+        if (fp_sve_usable()) {
+            context_fp_preserve_call();
+            for (i = 0; i < 32; ++i) if (r->fp_mask & (1U << i))
+                memcpy(&nbdriver_task_thread(current)->uw.fpsimd_state.vregs[i], r->regs.v[i], 16);
+            context_fp_update_call(&nbdriver_task_thread(current)->uw.fpsimd_state);
+        } else if (fp_usable()) {
+            flush_fp();
+            for (i = 0; i < 32; ++i) if (r->fp_mask & (1U << i))
+                memcpy(&nbdriver_task_thread(current)->uw.fpsimd_state.vregs[i], r->regs.v[i], 16);
+            set_thread_flag(TIF_FOREIGN_FPSTATE);
+        } else { preempt_enable(); goto restore; }
         preempt_enable();
     }
     for (i = 0; i < 31; ++i) if (r->gp_mask & (1ULL << i)) regs->regs[i] = r->regs.x[i];
@@ -147,10 +173,14 @@ __visible __used noinline struct module *nbdriver_context_work_run(struct callba
         !user_mode(regs) || regs->pc != event->capture.regs.pc ||
         regs->sp != event->capture.regs.sp) goto finish;
     preempt_disable();
-    if (fp_usable()) {
-        flush_fp();
+    if (fp_sve_usable() || fp_usable()) {
+        if (fp_sve_usable()) context_fp_preserve_call();
+        else flush_fp();
         memcpy(event->capture.regs.v, nbdriver_task_thread(current)->uw.fpsimd_state.vregs, 512);
         event->capture.flags |= NBDRIVER_CONTEXT_FP;
+    } else {
+        nbd_warn("stage=context reason=fp_unavailable extensions=%u native_sve=%u\n",
+            fp_extensions(), !!(context_preserve_fp && context_update_fp));
     }
     preempt_enable();
     event->capture.deadline_ns = ktime_get_ns() + 20000000ULL;
@@ -301,5 +331,8 @@ void nbdriver_context_init(void)
 {
     context_task_work = (void *)nbdriver_ksym_lookup_optional("task_work_add");
     context_flush_fp = (void *)nbdriver_ksym_lookup_optional("fpsimd_save_and_flush_cpu_state");
-    nbd_info("stage=context available=%u backend=task_work timeout_ms=20\n", nbdriver_context_ready());
+    context_preserve_fp = (void *)nbdriver_ksym_lookup_optional("fpsimd_signal_preserve_current_state");
+    context_update_fp = (void *)nbdriver_ksym_lookup_optional("fpsimd_update_current_state");
+    nbd_info("stage=context available=%u backend=task_work timeout_ms=20 native_sve=%u\n",
+        nbdriver_context_ready(), !!(context_preserve_fp && context_update_fp));
 }
