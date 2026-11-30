@@ -42,6 +42,8 @@
 #include "nbdriver_ksym.h"
 #include "nbdriver_log.h"
 #include "nbdriver_query.h"
+#include "nbdriver_read.h"
+#include "nbdriver_fp_scale.h"
 #include "nbdriver_runtime.h"
 #include "nbdriver_sf_groups.h"
 
@@ -65,6 +67,83 @@ struct hwb_fault_info {
     int sig, code;
     const char *name;
 };
+struct hwb_fp_scale {
+    struct nbdriver_fp_scale_rule rule;
+    struct nbdriver_fp_cache_entry entries[NBDRIVER_FP_CACHE_SIZE];
+    u64 applies;
+};
+/* IRQs off, hwb_lock held: bounded copies never fault/sleep. No allocations,
+ * rendezvous, records, cross-CPU rearm or userspace waits in this path. */
+static bool hwb_fp_copy(void *out, u64 address, unsigned int size, bool write)
+{
+    unsigned long left;
+    if (!access_ok(u64_to_user_ptr(address), size)) return false;
+    pagefault_disable();
+    if (write) left = __copy_to_user_inatomic(u64_to_user_ptr(address), out, size);
+    else left = __copy_from_user_inatomic(out, u64_to_user_ptr(address), size);
+    pagefault_enable();
+    return !left;
+}
+static bool hwb_fp_hit(struct hwb_fp_scale *fast, struct pt_regs *regs)
+{
+    const struct nbdriver_fp_scale_rule *r = &fast->rule;
+    const u64 base = regs->regs[(r->instruction >> 5) & 31U] & 0x00ffffffffffffffULL;
+    const u64 at = base + (((r->instruction >> 15) & 127U) * 4U);
+    u32 values[3] = {}, tag = 0;
+    unsigned int j;
+    struct nbdriver_fp_cache_entry *entry = NULL;
+    bool changed = false;
+    if (!hwb_fp_copy(values, at, 8, false)) return false;
+    if (hwb_fp_copy(&tag, base + r->tag_offset, 4, false)) {
+        for (j = 0; j < 2; ++j) if (tag == r->tags[j]) break;
+        if (j < 2 && (r->counts[j] == 2 || hwb_fp_copy(&values[2], at + 8, 4, false)))
+            entry = nbd_fp_prepare(fast->entries, r, at, base + r->tag_offset, tag, values);
+    }
+    if (entry && memcmp(values, entry->applied, entry->count * 4)) {
+        if (!hwb_fp_copy(entry->applied, at, entry->count * 4, true)) {
+            /* A short write must not leave partial scaling behind. */
+            bool restored = hwb_fp_copy(values, at, entry->count * 4, true);
+            if (!restored) nbd_err("stage=fp_scale reason=partial_write_restore_failed\n");
+            entry = NULL;
+        } else changed = true;
+    }
+    if (!nbdriver_context_fp_pair(regs, r->instruction & 31U,
+        (r->instruction >> 10) & 31U, entry ? entry->applied[0] : values[0],
+        entry ? entry->applied[1] : values[1])) {
+        if (changed) {
+            bool restored = hwb_fp_copy(values, at, entry->count * 4, true);
+            if (!restored) nbd_err("stage=fp_scale reason=fp_restore_failed\n");
+        }
+        return false;
+    }
+    if (entry) ++fast->applies;
+    return true;
+}
+/* Called after disarm/IPI/RCU drain, without spinlocks. Restore only data
+ * whose current tag and bytes still exactly match our last application. */
+static void hwb_fp_restore(struct hwb_fp_scale *fast, struct mm_struct *mm, pid_t pid, u64 start)
+{
+    unsigned int i;
+    if (!fast || !mmget_not_zero(mm)) return;
+    for (i = 0; i < NBDRIVER_FP_CACHE_SIZE; ++i) {
+        const struct nbdriver_fp_cache_entry *e = &fast->entries[i];
+        struct nbdriver_read_request read = {};
+        struct nbdriver_write_request write = {};
+        u32 tag = 0, values[3] = {};
+        if (!e->address) continue;
+        read.address = e->tag_address; read.size = 4;
+        if (nbdriver_read_mm(mm, &read, (u8 *)&tag, false) || read.copied != 4 || tag != e->tag) continue;
+        memset(&read, 0, sizeof(read)); read.address = e->address; read.size = e->count * 4;
+        if (nbdriver_read_mm(mm, &read, (u8 *)values, false) || read.copied != read.size ||
+            memcmp(values, e->applied, read.size)) continue;
+        write.pid = pid; write.expected_start_ns = start;
+        write.address = e->address; write.size = e->count * 4;
+        if (nbdriver_write_target_bytes(&write, (const u8 *)e->original) || write.copied != write.size)
+            nbd_warn("stage=fp_scale reason=restore_failed error=%d\n", -EIO);
+    }
+    mmput(mm);
+}
+
 struct hwb_point {
     struct file *owner;
     struct task_struct *task;
@@ -74,6 +153,7 @@ struct hwb_point {
     s32 pid, tid;
     u32 type, length;
     bool group, armed, retiring, context;
+    struct hwb_fp_scale *fast;
     int error;
     struct nbdriver_hwbp_record records[NBDRIVER_HWBP_RECORDS];
 };
@@ -224,6 +304,11 @@ static int hwb_breakpoint(unsigned long address, hwb_esr_t esr, struct pt_regs *
         if (!hwb_owned(slot, installed, control)) continue;
         if (hwb_matches(point)) {
             const bool capture = point->armed;
+            if (point->fast && capture && !point->retiring && hwb_fp_hit(point->fast, regs)) {
+                ++point->sequence;
+                handled = true;
+                continue;
+            }
             hwb_disarm(point, slot, regs->pc, regs, false);
             if (capture && point->context && !point->retiring &&
                 !nbdriver_context_queue(point->owner, point->handle, regs)) point->error = -EAGAIN;
@@ -323,6 +408,8 @@ static int hwb_cpu_offline(unsigned int cpu)
 
 static void hwb_free_point(struct hwb_point *point)
 {
+    hwb_fp_restore(point->fast, point->mm, point->pid, point->start_ns);
+    kvfree(point->fast);
     mmdrop(point->mm);
     put_task_struct(point->task);
     kvfree(point);
@@ -366,10 +453,13 @@ static int hwb_add(struct file *owner, struct nbdriver_hwbp_request *request)
     u64 base, control;
     unsigned int first, limit, slot, i;
     int error = -EINVAL;
-    if ((request->flags & ~NBDRIVER_HWBP_CONTEXT) || request->pid <= 0 || request->tid < 0 || !request->expected_start_ns ||
+    if ((request->flags & ~(NBDRIVER_HWBP_CONTEXT | NBDRIVER_HWBP_FP_SCALE)) || request->pid <= 0 || request->tid < 0 || !request->expected_start_ns ||
         !nbd_hwb_shape(request->address, request->type, request->length, &base, &control)) return -EINVAL;
     if ((request->flags & NBDRIVER_HWBP_CONTEXT) &&
         (request->type != NBDRIVER_HWBP_X || !nbdriver_context_ready())) return -EOPNOTSUPP;
+    if ((request->flags & NBDRIVER_HWBP_FP_SCALE) &&
+        ((request->flags & NBDRIVER_HWBP_CONTEXT) || request->type != NBDRIVER_HWBP_X ||
+        !nbdriver_context_ready())) return -EOPNOTSUPP;
     leader = nbdriver_query_get_process(request->pid, request->expected_start_ns);
     if (IS_ERR(leader)) return PTR_ERR(leader);
     if (request->tid && request->tid != request->pid) {
@@ -390,6 +480,18 @@ static int hwb_add(struct file *owner, struct nbdriver_hwbp_request *request)
         request->length > mm->task_size - request->address) goto put_mm;
     point = kvzalloc(sizeof(*point), GFP_KERNEL);
     if (!point) { error = -ENOMEM; goto put_mm; }
+    if (request->flags & NBDRIVER_HWBP_FP_SCALE) {
+        struct nbdriver_read_request check = {};
+        u32 instruction = 0;
+        point->fast = kvzalloc(sizeof(*point->fast), GFP_KERNEL);
+        if (!point->fast) { error = -ENOMEM; goto free_point; }
+        if (!request->records || copy_from_user(&point->fast->rule,
+            u64_to_user_ptr(request->records), sizeof(point->fast->rule))) { error = -EFAULT; goto free_point; }
+        if (!nbd_fp_rule_valid(&point->fast->rule)) { error = -EINVAL; goto free_point; }
+        check.address = request->address; check.size = 4;
+        if (nbdriver_read_mm(mm, &check, (u8 *)&instruction, false) || check.copied != 4 ||
+            instruction != point->fast->rule.instruction) { error = -ENOEXEC; goto free_point; }
+    }
     point->owner = owner; point->task = task; point->mm = mm;
     point->pid = request->pid;
     point->tid = request->tid ? task_pid_vnr(task) : 0;
@@ -427,6 +529,7 @@ static int hwb_add(struct file *owner, struct nbdriver_hwbp_request *request)
     if (error) { hwb_remove_points(owner, point->handle); request->handle = 0; }
     return error;
 free_point:
+    kvfree(point->fast);
     kvfree(point);
 put_mm:
     mmput(mm);
@@ -450,6 +553,7 @@ static void hwb_status(struct nbdriver_hwbp_request *request, struct hwb_point *
 {
     unsigned long flags;
     request->flags = hwb_available ? NBDRIVER_HWBP_AVAILABLE | NBDRIVER_HWBP_RAW_REGISTERS : 0;
+    if (hwb_available && nbdriver_context_ready()) request->flags |= NBDRIVER_HWBP_FP_SCALE;
     request->exec_slots = hwb_brps;
     request->watch_slots = hwb_wrps;
     request->switch_missed = READ_ONCE(hwb_switch_probe.nmissed);
@@ -465,6 +569,8 @@ static void hwb_status(struct nbdriver_hwbp_request *request, struct hwb_point *
     request->hits = point->sequence;
     request->dropped = point->sequence > NBDRIVER_HWBP_RECORDS ? point->sequence - NBDRIVER_HWBP_RECORDS : 0;
     if (point->armed) request->flags |= NBDRIVER_HWBP_ARMED;
+    if (point->fast) { request->flags |= NBDRIVER_HWBP_FP_SCALE; request->dropped = point->fast->applies; }
+    else request->flags &= ~NBDRIVER_HWBP_FP_SCALE;
     if (point->context) request->flags |= NBDRIVER_HWBP_CONTEXT;
     if (!hwb_live(point)) request->flags |= NBDRIVER_HWBP_TARGET_GONE;
     if (point->error) request->error = point->error;
@@ -498,7 +604,7 @@ long nbdriver_hwbp_ioctl(struct file *owner, unsigned long argument)
     if (!capable(CAP_SYS_PTRACE) && !nbdriver_sf_control_caller()) return -EPERM;
     if (!argument || copy_from_user(&request, (void __user *)argument, sizeof(request))) return -EFAULT;
     if (request.version != NBDRIVER_HWBP_ABI_VERSION || request.size != sizeof(request)) return -EPROTO;
-    if (request.reserved || request.operation > NBDRIVER_HWBP_REARM) return -EINVAL;
+    if (request.reserved || request.operation > NBDRIVER_HWBP_FAST_READ) return -EINVAL;
     if (request.operation == NBDRIVER_HWBP_READ) {
         if (!request.handle || !request.records || !request.capacity || request.capacity > NBDRIVER_HWBP_RECORDS) return -EINVAL;
         records = kvmalloc_array(request.capacity, sizeof(*records), GFP_KERNEL);
@@ -522,6 +628,17 @@ long nbdriver_hwbp_ioctl(struct file *owner, unsigned long argument)
         if (!point) { error = -ENOENT; goto status; }
         if (request.operation == NBDRIVER_HWBP_REMOVE) {
             hwb_remove_points(owner, request.handle); point = NULL;
+        } else if (request.operation == NBDRIVER_HWBP_PAUSE) {
+            raw_spin_lock_irqsave(&hwb_lock, flags);
+            if (point->armed) { point->armed = false; atomic_dec(&hwb_armed); }
+            raw_spin_unlock_irqrestore(&hwb_lock, flags);
+            on_each_cpu(hwb_apply_cpu, NULL, 1);
+        } else if (request.operation == NBDRIVER_HWBP_FAST_READ) {
+            if (!point->fast || point->armed || request.capacity != NBDRIVER_FP_CACHE_SIZE || !request.records)
+                error = -EINVAL;
+            else if (copy_to_user(u64_to_user_ptr(request.records), point->fast->entries, sizeof(point->fast->entries)))
+                error = -EFAULT;
+            else request.count = NBDRIVER_FP_CACHE_SIZE;
         } else if (request.operation == NBDRIVER_HWBP_REARM) {
             raw_spin_lock_irqsave(&hwb_lock, flags);
             if (!hwb_live(point)) error = -ESTALE;
@@ -547,7 +664,7 @@ status:
     hwb_status(&request, point);
     if (!error && request.error) error = request.error;
     request.error = error;
-    if (request.operation != NBDRIVER_HWBP_INFO && request.operation != NBDRIVER_HWBP_READ)
+    if (request.operation != NBDRIVER_HWBP_INFO && request.operation != NBDRIVER_HWBP_READ && request.operation != NBDRIVER_HWBP_FAST_READ)
         nbd_info("stage=hwbp operation=%u status=%s error=%d type=%u hits=%llu\n",
             request.operation, error ? "failed" : "ok", error, request.type,
             (unsigned long long)request.hits);

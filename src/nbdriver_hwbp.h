@@ -9,6 +9,7 @@ void nbdriver_hwbp_quiesce(void);
 void nbdriver_hwbp_release(struct file *file);
 long nbdriver_hwbp_ioctl(struct file *file, unsigned long argument);
 struct pt_regs;
+bool nbdriver_context_fp_pair(struct pt_regs *, unsigned int, unsigned int, u32, u32);
 void nbdriver_context_init(void);
 bool nbdriver_context_ready(void);
 bool nbdriver_context_queue(struct file *, unsigned long long, struct pt_regs *);

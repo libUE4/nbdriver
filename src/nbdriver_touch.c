@@ -19,6 +19,7 @@
 #include "nbdriver_abi.h"
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
+#include "nbdriver_task_layout.h"
 #include "nbdriver_log.h"
 #include "nbdriver_touch.h"
 #include "nbdriver_touch_route.h"
@@ -87,7 +88,7 @@ struct nbdriver_touch_virtual_state {
 
 static DEFINE_MUTEX(nbdriver_touch_virtual_lock);
 static struct nbdriver_touch_virtual_state nbdriver_touch_virtual;
-static struct delayed_work nbdriver_touch_watchdog_work;
+static struct nbdriver_delayed_work nbdriver_touch_watchdog_work;
 static unsigned int nbdriver_touch_physical_active_count(
 	struct input_dev *dev, unsigned int slots);
 
@@ -96,6 +97,12 @@ static void nbdriver_touch_virtual_watchdog(struct work_struct *work);
 static bool nbdriver_touch_candidate(struct input_dev *dev)
 {
 	if (!dev || !test_bit(EV_ABS, dev->evbit))
+		return false;
+	/* Indirect multitouch pads expose the same MT axes as a panel.
+	 * They must not claim the screen snapshot or UI capture backend.
+	 * Keep legacy panels without property bits supported. */
+	if (test_bit(INPUT_PROP_POINTER, dev->propbit) &&
+	    !test_bit(INPUT_PROP_DIRECT, dev->propbit))
 		return false;
 	if (test_bit(ABS_MT_POSITION_X, dev->absbit) &&
 	    test_bit(ABS_MT_POSITION_Y, dev->absbit))
@@ -613,7 +620,7 @@ static void nbdriver_touch_virtual_watchdog(struct work_struct *work)
 	}
 	mutex_unlock(&nbdriver_touch_virtual_lock);
 	if (active)
-		schedule_delayed_work(&nbdriver_touch_watchdog_work,
+		nbdriver_schedule_delayed_work(&nbdriver_touch_watchdog_work,
 			msecs_to_jiffies(NBDRIVER_TOUCH_WATCHDOG_MS));
 }
 
@@ -813,7 +820,7 @@ static int nbdriver_touch_virtual_event_locked(
 			nbdriver_touch_virtual.active[slot] = false;
 		else {
 			nbdriver_touch_virtual.last_event_jiffies = jiffies;
-			schedule_delayed_work(&nbdriver_touch_watchdog_work,
+			nbdriver_schedule_delayed_work(&nbdriver_touch_watchdog_work,
 				msecs_to_jiffies(NBDRIVER_TOUCH_WATCHDOG_MS));
 		}
 		return ret;
@@ -824,7 +831,7 @@ static int nbdriver_touch_virtual_event_locked(
 		ret = nbdriver_touch_virtual_report_locked(slot, x, y, true);
 		if (!ret) {
 			nbdriver_touch_virtual.last_event_jiffies = jiffies;
-			schedule_delayed_work(&nbdriver_touch_watchdog_work,
+			nbdriver_schedule_delayed_work(&nbdriver_touch_watchdog_work,
 				msecs_to_jiffies(NBDRIVER_TOUCH_WATCHDOG_MS));
 		}
 		return ret;
@@ -1033,8 +1040,10 @@ int nbdriver_touch_init(void)
 	struct input_dev *dev;
 	unsigned long flags;
 
-	INIT_DELAYED_WORK(&nbdriver_touch_watchdog_work,
+	ret_handle = nbdriver_delayed_work_init(&nbdriver_touch_watchdog_work,
 		nbdriver_touch_virtual_watchdog);
+	if (ret_handle)
+		return ret_handle;
 
 	nbdriver_touch_probe = (struct kprobe) {
 		.symbol_name = "input_handle_event",
@@ -1105,7 +1114,7 @@ int nbdriver_touch_init(void)
 
 void nbdriver_touch_exit(void)
 {
-	cancel_delayed_work_sync(&nbdriver_touch_watchdog_work);
+	nbdriver_delayed_work_destroy(&nbdriver_touch_watchdog_work);
 	mutex_lock(&nbdriver_touch_virtual_lock);
 	nbdriver_touch_virtual_destroy_locked();
 	mutex_unlock(&nbdriver_touch_virtual_lock);

@@ -753,6 +753,25 @@ struct nbdriver_gyro_request {
 #define NBDRIVER_HWBP_RECORD_IMPRECISE (1U << 0)
 #define NBDRIVER_HWBP_RECORD_KERNEL_ACCESS (1U << 1)
 #define NBDRIVER_HWBP_RECORDS 64U
+
+/* Guarded FP32 pair-load scaling: no target addresses or offsets in the
+ * driver. ADD copies this bounded rule through request.records. PAUSE stops
+ * hits before FAST_READ exports restoration ownership. No rendezvous/IPI on
+ * a successful hit; INFO reports applied count in dropped for this mode. */
+#define NBDRIVER_HWBP_FP_SCALE (1U << 5)
+#define NBDRIVER_HWBP_PAUSE 6U
+#define NBDRIVER_HWBP_FAST_READ 7U
+#define NBDRIVER_FP_CACHE_SIZE 256U
+struct nbdriver_fp_scale_rule {
+    nbdriver_u32 version, size, instruction, factor;
+    nbdriver_u32 tag_offset, tags[2], counts[2];
+    nbdriver_u32 minimum[2][3], maximum[2][3];
+};
+struct nbdriver_fp_cache_entry {
+    nbdriver_u64 address, tag_address;
+    nbdriver_u32 tag, count, original[3], applied[3];
+};
+
 struct nbdriver_hwbp_record {
     nbdriver_u64 sequence, timestamp_ns, handle, address;
     nbdriver_s32 pid, tid;
