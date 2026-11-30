@@ -717,12 +717,39 @@ void nbdriver_hwbp_exit(void)
     hwb_faults = NULL;
 }
 
+/* LLVM's internal-linkage hash is part of the runtime name on some 5.10
+ * kernels. Resolve only the handlers actually present in the native dispatch
+ * table; never select a similarly named probe or an arbitrary first match. */
+static bool hwb_handler_name(const char *name, const char *base)
+{
+    size_t length = strlen(base);
+    unsigned int i;
+    const char *suffix;
+    if (strncmp(name, base, length)) return false;
+    suffix = name + length;
+    if (!*suffix || !strcmp(suffix, ".cfi_jt")) return true;
+    if (*suffix++ != '$') return false;
+    for (i = 0; i < 32; ++i)
+        if (!((suffix[i] >= '0' && suffix[i] <= '9') ||
+              (suffix[i] >= 'a' && suffix[i] <= 'f'))) return false;
+    suffix += 32;
+    return !*suffix || !strcmp(suffix, ".cfi_jt");
+}
+static int (*hwb_name_lookup)(unsigned long, char *);
+static noinline int NBDRIVER_NO_CFI
+hwb_lookup_symbol(unsigned long address, char *name)
+{
+    return hwb_name_lookup(address, name);
+}
+
 void nbdriver_hwbp_init(void)
 {
     static const char *const names[] = { "finish_task_switch", "finish_task_switch.isra.0",
         "finish_task_switch.constprop.0", "finish_task_switch.isra" };
     unsigned long table, bp, wp, bp_cfi, wp_cfi;
     unsigned int i;
+    char handler_name[512];
+    bool ambiguous = false, named = false;
     u64 dfr = read_sysreg(id_aa64dfr0_el1);
     int error = -ENOENT;
     hwb_brps = min_t(unsigned int, ((dfr >> 12) & 15) + 1, 6);
@@ -737,7 +764,9 @@ void nbdriver_hwbp_init(void)
      * exception table at their .cfi_jt entry instead of the body symbol. */
     bp_cfi = nbdriver_ksym_lookup_optional("breakpoint_handler.cfi_jt");
     wp_cfi = nbdriver_ksym_lookup_optional("watchpoint_handler.cfi_jt");
-    if (!table || !bp || !wp || !hwb_brps || !hwb_wrps) {
+    hwb_name_lookup = (void *)nbdriver_ksym_lookup_optional("lookup_symbol_name");
+    if (!table || !hwb_brps || !hwb_wrps ||
+        (((!bp && !bp_cfi) || (!wp && !wp_cfi)) && !hwb_name_lookup)) {
         error = -ENOENT;
         nbd_warn("stage=hwbp_discovery status=missing table=%u breakpoint=%u watchpoint=%u exec_slots=%u watch_slots=%u\n",
             !!table, !!bp, !!wp, hwb_brps, hwb_wrps);
@@ -748,15 +777,31 @@ void nbdriver_hwbp_init(void)
      * sixteen. Resolve the handlers rather than guessing watchpoint index. */
     for (i = 0; i < 8; ++i) {
         const unsigned long handler = (unsigned long)READ_ONCE(hwb_faults[i].fn);
-        if (handler == bp || (bp_cfi && handler == bp_cfi)) hwb_bp_index = i;
-        if (handler == wp || (wp_cfi && handler == wp_cfi)) hwb_wp_index = i;
+        bool is_bp = (bp && handler == bp) || (bp_cfi && handler == bp_cfi);
+        bool is_wp = (wp && handler == wp) || (wp_cfi && handler == wp_cfi);
+        if (!is_bp && !is_wp && handler && hwb_name_lookup &&
+            !hwb_lookup_symbol(handler, handler_name)) {
+            is_bp = hwb_handler_name(handler_name, "breakpoint_handler");
+            is_wp = hwb_handler_name(handler_name, "watchpoint_handler");
+            if (is_bp || is_wp) named = true;
+        }
+        if (is_bp) {
+            if (hwb_bp_index >= 0) ambiguous = true;
+            hwb_bp_index = i;
+        }
+        if (is_wp) {
+            if (hwb_wp_index >= 0) ambiguous = true;
+            hwb_wp_index = i;
+        }
     }
-    if (hwb_bp_index < 0 || hwb_wp_index < 0) {
+    if (ambiguous || hwb_bp_index < 0 || hwb_wp_index < 0) {
         error = -ENOENT;
-		nbd_warn("stage=hwbp_discovery status=handler_not_in_table bp_index=%d wp_index=%d bp_cfi=%u wp_cfi=%u\n",
+		nbd_warn("stage=hwbp_discovery status=handler_not_unique bp_index=%d wp_index=%d bp_cfi=%u wp_cfi=%u\n",
 			hwb_bp_index, hwb_wp_index, !!bp_cfi, !!wp_cfi);
         goto unavailable;
     }
+    nbd_info("stage=hwbp_discovery status=verified source=%s bp_index=%d wp_index=%d\n",
+        named ? "native_table_symbol_name" : "exact_symbol", hwb_bp_index, hwb_wp_index);
     hwb_cpu = alloc_percpu(struct hwb_cpu);
     if (!hwb_cpu) {
         error = -ENOMEM;

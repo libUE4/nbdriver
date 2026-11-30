@@ -58,7 +58,7 @@ def inspect(module, objdump, nm):
                      "config_free_cred", "config_dput", "config_filp_open",
                      "config_read_bytes", "config_write_bytes", "config_sync",
                      "config_want_write", "config_drop_write",
-                     "work_create_thread", "work_stop_thread", "work_should_stop",
+                     "hwb_lookup_symbol", "work_create_thread", "work_stop_thread", "work_should_stop",
                      "work_wake_thread", "work_wait_timeout", "work_wait_bit", "work_wake_bit"):
         found = [(name, body) for name, body in functions.items()
                  if re.match(re.escape(required) + r"(?:[.$]|$)", name)]
