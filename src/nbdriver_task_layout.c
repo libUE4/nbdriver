@@ -20,6 +20,22 @@ unsigned long nbdriver_task_thread_offset = offsetof(struct task_struct, thread)
 unsigned long nbdriver_signal_exec_update_offset =
 	offsetof(struct signal_struct, exec_update_lock);
 
+#ifdef CONFIG_ARM64_SME
+static unsigned long sme_svcr_offset;
+static bool sme_svcr_verified;
+#endif
+
+bool nbdriver_task_sme_state(u64 *svcr)
+{
+#ifdef CONFIG_ARM64_SME
+    if (!sme_svcr_verified || !svcr) return false;
+    *svcr = READ_ONCE(*(u64 *)((char *)nbdriver_task_thread(current) + sme_svcr_offset));
+    return true;
+#else
+    return false;
+#endif
+}
+
 struct btf;
 static const struct btf *layout_btf;
 static unsigned int delayed_work_size;
@@ -197,6 +213,19 @@ int nbdriver_task_layout_init(void)
 		return ret;
 	nbdriver_task_thread_offset = offset;
 	layout_btf = btf;
+#ifdef CONFIG_ARM64_SME
+    {
+        unsigned long svcr_offset;
+        if (!member_offset(btf, thread_type, "svcr", &svcr_offset) &&
+            !(svcr_offset & (sizeof(u64) - 1)) &&
+            svcr_offset <= thread_type->size &&
+            sizeof(u64) <= thread_type->size - svcr_offset) {
+            sme_svcr_offset = svcr_offset;
+            sme_svcr_verified = true;
+            nbd_info("stage=sme_layout status=verified svcr_offset=%lu\n", svcr_offset);
+        }
+    }
+#endif
 	nbd_info("stage=task_layout source=kernel_btf status=verified task_size=%u thread_offset=%lu compiled_offset=%lu\n",
 		task_type->size, offset, offsetof(struct task_struct, thread));
 	return 0;

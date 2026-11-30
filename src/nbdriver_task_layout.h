@@ -9,6 +9,8 @@
 #include <asm/processor.h>
 
 int nbdriver_task_layout_init(void);
+/* Only returns saved SME state after BTF proved its actual member offset. */
+bool nbdriver_task_sme_state(u64 *svcr);
 int nbdriver_work_layout_init(void);
 /* Callbacks must ignore their work argument: the no-BTF thread path passes NULL.
  * No native work, timer or waitqueue object is embedded in that path. */
