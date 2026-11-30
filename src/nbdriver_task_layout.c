@@ -17,6 +17,8 @@
 #include "nbdriver_task_layout.h"
 
 unsigned long nbdriver_task_thread_offset = offsetof(struct task_struct, thread);
+unsigned long nbdriver_signal_exec_update_offset =
+	offsetof(struct signal_struct, exec_update_lock);
 
 struct btf;
 static const struct btf *layout_btf;
@@ -101,6 +103,33 @@ static int verify_fields(const struct btf *btf, const struct btf_type *type,
 	return 0;
 }
 
+/* signal_struct embeds objects that vendors may enlarge before the exec lock.
+ * Pass its native offset to native rwsem functions; never copy the lock. */
+static int signal_layout_init(const struct btf *btf)
+{
+	const struct btf_type *signal, *lock;
+	unsigned long offset = 0;
+	s32 signal_id = find_type(btf, "signal_struct");
+	s32 lock_id = find_type(btf, "rw_semaphore");
+	int ret;
+
+	if (signal_id <= 0 || lock_id <= 0)
+		return -ELIBBAD;
+	signal = type_by_id(btf, signal_id);
+	lock = type_by_id(btf, lock_id);
+	if (!signal || !lock || BTF_INFO_KIND(lock->info) != BTF_KIND_STRUCT ||
+	    !lock->size || lock->size > 65536)
+		return -ELIBBAD;
+	ret = member_offset(btf, signal, "exec_update_lock", &offset);
+	if (ret || (offset & (__alignof__(struct rw_semaphore) - 1)) ||
+	    lock->size > signal->size - offset)
+		return -ELIBBAD;
+	nbdriver_signal_exec_update_offset = offset;
+	nbd_info("stage=signal_layout source=kernel_btf status=verified exec_update_offset=%lu compiled_offset=%lu signal_size=%u lock_size=%u\n",
+		offset, offsetof(struct signal_struct, exec_update_lock), signal->size, lock->size);
+	return 0;
+}
+
 int nbdriver_task_layout_init(void)
 {
 	const struct btf **slot;
@@ -131,11 +160,13 @@ int nbdriver_task_layout_init(void)
 	slot = (const struct btf **)nbdriver_ksym_lookup_optional("btf_vmlinux");
 	if (!slot) {
 		nbd_info("stage=task_layout source=build_headers btf=unavailable\n");
+		nbd_info("stage=signal_layout source=build_headers btf=unavailable\n");
 		return 0;
 	}
 	btf = READ_ONCE(*slot);
 	if (IS_ERR_OR_NULL(btf)) {
 		nbd_info("stage=task_layout source=build_headers btf=disabled\n");
+		nbd_info("stage=signal_layout source=build_headers btf=disabled\n");
 		return 0;
 	}
 	layout_find = (void *)nbdriver_ksym_lookup_optional("btf_find_by_name_kind");
@@ -161,6 +192,9 @@ int nbdriver_task_layout_init(void)
 	if ((offset & (__alignof__(struct thread_struct) - 1)) ||
 	    offset > task_type->size || sizeof(struct thread_struct) > task_type->size - offset)
 		return -ELIBBAD;
+	ret = signal_layout_init(btf);
+	if (ret)
+		return ret;
 	nbdriver_task_thread_offset = offset;
 	layout_btf = btf;
 	nbd_info("stage=task_layout source=kernel_btf status=verified task_size=%u thread_offset=%lu compiled_offset=%lu\n",

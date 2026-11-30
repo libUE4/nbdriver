@@ -1015,7 +1015,7 @@ static noinline bool NBDRIVER_NO_CFI query_may_access(struct task_struct *task)
 /* Hold exec_update_lock through permission checking and the metadata sample. */
 static int query_lock_task(struct task_struct *task)
 {
-	int ret = down_read_killable(&task->signal->exec_update_lock);
+	int ret = down_read_killable(nbdriver_task_exec_lock(task));
 
 	if (ret)
 		return ret;
@@ -1024,7 +1024,7 @@ static int query_lock_task(struct task_struct *task)
 	else if (!query_may_access(task))
 		ret = -EACCES;
 	if (ret)
-		up_read(&task->signal->exec_update_lock);
+		up_read(nbdriver_task_exec_lock(task));
 	return ret;
 }
 
@@ -1054,7 +1054,7 @@ static struct task_struct *query_task(pid_t pid, pid_t tid,
 		ret = -ESTALE;
 	if (!ret)
 		return task;
-	up_read(&task->signal->exec_update_lock);
+	up_read(nbdriver_task_exec_lock(task));
 put_task:
 	put_task_struct(task);
 	return ERR_PTR(ret);
@@ -1062,7 +1062,7 @@ put_task:
 
 static void query_put_task(struct task_struct *task)
 {
-	up_read(&task->signal->exec_update_lock);
+	up_read(nbdriver_task_exec_lock(task));
 	put_task_struct(task);
 }
 
@@ -1165,7 +1165,7 @@ static long query_find_process(unsigned long argument)
 		}
 		mmput(mm);
  unlock:
-		up_read(&task->signal->exec_update_lock);
+		up_read(nbdriver_task_exec_lock(task));
 	}
  put_candidates:
 	for (i = 0; i < count; ++i)
