@@ -36,6 +36,7 @@
 #include <asm/esr.h>
 #include <asm/compat.h>
 #include <asm/ptrace.h>
+#include "nbdriver_cfi.h"
 #include "nbdriver_hwbp.h"
 #include "nbdriver_hwbp_regs.h"
 #include "nbdriver_hwbp_rules.h"
