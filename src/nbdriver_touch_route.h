@@ -5,8 +5,11 @@
 /* Frame policy shared by the kernel bridge and the host regression. No locks,
  * allocation, input-core calls or user pointers are allowed in this layer. */
 #define NBDRIVER_ROUTE_AXES 14U
-#define NBDRIVER_ROUTE_VALUES 1024U
+/* Hardware slot tables can exceed the userspace snapshot's contact count. */
+#define NBDRIVER_ROUTE_SLOTS 32U
 #define NBDRIVER_ROUTE_INPUT_MAX 768U
+#define NBDRIVER_ROUTE_VALUES (NBDRIVER_ROUTE_INPUT_MAX + \
+    NBDRIVER_ROUTE_SLOTS * (NBDRIVER_ROUTE_AXES + 2U) + 16U)
 #define NBDRIVER_ROUTE_SYSTEM 1U
 #define NBDRIVER_ROUTE_UI 2U
 
@@ -29,11 +32,11 @@ struct nbdriver_route_contact {
 struct nbdriver_touch_route {
 	struct nbdriver_touch_capture_rect rects[NBDRIVER_TOUCH_CAPTURE_RECTS];
 	unsigned int rect_count;
-	unsigned int owner[NBDRIVER_TOUCH_MAX_CONTACTS];
-	unsigned int contact_epoch[NBDRIVER_TOUCH_MAX_CONTACTS];
+	unsigned int owner[NBDRIVER_ROUTE_SLOTS];
+	unsigned int contact_epoch[NBDRIVER_ROUTE_SLOTS];
 	unsigned int epoch;
-	int identity[NBDRIVER_TOUCH_MAX_CONTACTS];
-	struct nbdriver_route_contact sent[NBDRIVER_TOUCH_MAX_CONTACTS];
+	int identity[NBDRIVER_ROUTE_SLOTS];
+	struct nbdriver_route_contact sent[NBDRIVER_ROUTE_SLOTS];
 	int slot;
 	unsigned int sent_keys;
 	int sent_legacy[4];
@@ -134,7 +137,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 {
 	unsigned int i, j, n = 0, live = 0;
 	int primary = -1;
-	/* Caller proves count <= INPUT_MAX and slots <= MAX_CONTACTS. Each slot
+	/* Caller proves count <= INPUT_MAX and slots <= ROUTE_SLOTS. Each slot
 	 * adds at most SLOT + UP + fourteen axes; keys + legacy axes + SYN fit. */
 	for (i = 0; i < count; ++i) {
 		const struct input_value *v = &input[i];
