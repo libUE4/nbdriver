@@ -24,7 +24,7 @@
 #include "nbdriver_touch.h"
 #include "nbdriver_touch_route.h"
 
-#define NBDRIVER_TOUCH_SLOTS NBDRIVER_TOUCH_MAX_CONTACTS
+#define NBDRIVER_TOUCH_SLOTS NBDRIVER_ROUTE_SLOTS
 #define NBDRIVER_TOUCH_VIRTUAL_MAX 4U
 #define NBDRIVER_TOUCH_WATCHDOG_MS 500U
 
@@ -291,7 +291,7 @@ static unsigned int nbdriver_capture_contacts(struct input_dev *dev,
 	if (READ_ONCE(nbdriver_touch_virtual.initialized) &&
 	    dev == nbdriver_touch_virtual.dev)
 		slots = nbdriver_touch_virtual.original_slots;
-	if (slots > NBDRIVER_TOUCH_MAX_CONTACTS)
+	if (slots > NBDRIVER_TOUCH_SLOTS)
 		return 0;
 	for (i = 0; i < slots; ++i)
 		for (j = 0; j < NBDRIVER_ROUTE_AXES; ++j)
@@ -302,7 +302,7 @@ static unsigned int nbdriver_capture_contacts(struct input_dev *dev,
 
 static void NBDRIVER_NO_CFI nbdriver_capture_complete(struct input_dev *dev)
 {
-	struct nbdriver_route_contact contacts[NBDRIVER_TOUCH_MAX_CONTACTS];
+	struct nbdriver_route_contact contacts[NBDRIVER_TOUCH_SLOTS];
 	unsigned int slots, physical, i, axes = 0, keys = 0, legacy = 0;
 	static const unsigned int legacy_axes[] = {ABS_X, ABS_Y, ABS_PRESSURE, ABS_TOOL_WIDTH};
 	unsigned long flags;
@@ -883,7 +883,7 @@ static long nbdriver_touch_virtual_ioctl(struct file *owner,
 static long nbdriver_touch_capture_ioctl(struct file *file, unsigned long argument)
 {
 	struct nbdriver_touch_capture_request request;
-	struct nbdriver_route_contact contacts[NBDRIVER_TOUCH_MAX_CONTACTS];
+	struct nbdriver_route_contact contacts[NBDRIVER_TOUCH_SLOTS];
 	struct input_dev *dev = NULL;
 	unsigned long event_flags, flags;
 	unsigned int i, slots, keys = 0;
@@ -925,7 +925,7 @@ static long nbdriver_touch_capture_ioctl(struct file *file, unsigned long argume
 	spin_lock_irqsave(&nbdriver_touch_lock, flags);
 	/* Refuse devices whose complete frame cannot fit the fixed IRQ buffer. */
 	if (!dev->mt || dev->mt->num_slots < 1 || dev->max_vals > NBDRIVER_ROUTE_INPUT_MAX ||
-	    dev->mt->num_slots > NBDRIVER_TOUCH_MAX_CONTACTS) {
+	    dev->mt->num_slots > NBDRIVER_TOUCH_SLOTS) {
 		ret = -EOPNOTSUPP;
 		goto unlock;
 	}
