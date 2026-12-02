@@ -74,6 +74,9 @@ static int nbdriver_printk_visibility_init(void);
 static void nbdriver_printk_visibility_exit(void);
 static u32 nbdriver_printk_visibility_features(void);
 static u32 nbdriver_proc_visibility_features(void);
+static int nbdriver_kgsl_slots_init(void);
+static void nbdriver_kgsl_slots_exit(void);
+static long nbdriver_kgsl_slots_ioctl(unsigned long argument);
 int nbdriver_metadata_init(void)
 {
 	metadata_fget = (__typeof__(metadata_fget))nbdriver_ksym_lookup_optional("fget_task");
@@ -564,6 +567,7 @@ long nbdriver_metadata_ioctl(unsigned int command, unsigned long argument)
 	case NBDRIVER_IOC_GPU_PROPERTIES: return metadata_gpu_properties(argument);
 	case NBDRIVER_IOC_GPU_SYNC: return nbdriver_kgsl_sync_ioctl(argument);
 	case NBDRIVER_IOC_GPU_VISIBILITY: return nbdriver_kgsl_visibility_ioctl(argument);
+	case NBDRIVER_IOC_GPU_SLOTS: return nbdriver_kgsl_slots_ioctl(argument);
 	case NBDRIVER_IOC_RANDOM: return metadata_random(argument);
 	default: return -ENOTTY;
 	}
@@ -577,11 +581,13 @@ long nbdriver_metadata_ioctl(unsigned int command, unsigned long argument)
  * Never import foreign control entries or node creation overrides. */
 #include <linux/fdtable.h>
 #include <linux/idr.h>
+#include <linux/kprobes.h>
 #include <linux/kallsyms.h>
 #include <linux/limits.h>
 #include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/xarray.h>
+#include <asm/ptrace.h>
 
 static int (*kgsl_read_fn)(void *, const void *, size_t);
 static int (*kgsl_size_fn)(unsigned long, unsigned long *, unsigned long *);
@@ -1637,6 +1643,7 @@ void nbdriver_kgsl_init(void)
     kgsl_xas_find_marked_fn = (__typeof__(kgsl_xas_find_marked_fn))
         nbdriver_ksym_lookup_optional("xas_find_marked");
     nbdriver_kgsl_visibility_init();
+    (void)nbdriver_kgsl_slots_init();
     (void)nbdriver_proc_visibility_init();
     (void)nbdriver_pid_table_visibility_init();
     (void)nbdriver_module_trace_init();
@@ -1654,6 +1661,7 @@ void nbdriver_kgsl_exit(void)
     nbdriver_sysfs_module_exit();
     nbdriver_pidfd_visibility_exit();
     nbdriver_printk_visibility_exit();
+    nbdriver_kgsl_slots_exit();
     nbdriver_kgsl_visibility_exit();
     mutex_lock(&kgsl_lock);
     kgsl_clear_locked();
@@ -1941,6 +1949,273 @@ out:
     return ret;
 }
 /* ===== END src/features/nbdriver_kgsl.c ===== */
+
+/* ===== BEGIN src/features/nbdriver_gpu_slots.c ===== */
+/* Read-only context ownership tracker. The vendor UAPI handlers receive a
+ * kernel copy of the ioctl payload in X2: create writes context ID at +4,
+ * while destroy/submit carry context ID at +0. These offsets are public KGSL
+ * UAPI, not private structure offsets. DEVICE_SHADOW uses context_id * 40 on
+ * the verified target; this tracker publishes IDs only and never assumes a
+ * shadow stride or maps/modifies the vendor memstore. */
+struct gpu_slot_owner {
+    pid_t pid;
+    u64 start_ns;
+};
+struct gpu_slot_probe_data {
+    const void *request;
+    pid_t pid;
+    u64 start_ns;
+};
+static struct gpu_slot_owner gpu_slot_owners[NBDRIVER_GPU_SLOTS_MAX];
+static DEFINE_SPINLOCK(gpu_slots_lock);
+static atomic64_t gpu_slots_generation = ATOMIC64_INIT(1);
+static bool gpu_slots_active;
+static u32 gpu_slots_flags;
+static int gpu_slots_error;
+
+static bool gpu_slots_read_id(const void *request, unsigned int offset, u32 *id)
+{
+    return request && id && !kgsl_nofault(id, (const char *)request + offset, sizeof(*id));
+}
+
+static void gpu_slots_record(u32 id, pid_t pid, u64 start_ns)
+{
+    unsigned long irq_flags;
+    bool changed = false;
+
+    if (!id || id >= NBDRIVER_GPU_SLOTS_MAX || pid <= 0 || !start_ns)
+        return;
+    spin_lock_irqsave(&gpu_slots_lock, irq_flags);
+    if (gpu_slot_owners[id].pid != pid || gpu_slot_owners[id].start_ns != start_ns) {
+        gpu_slot_owners[id].pid = pid;
+        gpu_slot_owners[id].start_ns = start_ns;
+        changed = true;
+    }
+    if (changed)
+        atomic64_inc(&gpu_slots_generation);
+    spin_unlock_irqrestore(&gpu_slots_lock, irq_flags);
+}
+
+static void gpu_slots_forget(u32 id)
+{
+    unsigned long irq_flags;
+    bool changed = false;
+
+    if (!id || id >= NBDRIVER_GPU_SLOTS_MAX)
+        return;
+    spin_lock_irqsave(&gpu_slots_lock, irq_flags);
+    if (gpu_slot_owners[id].pid || gpu_slot_owners[id].start_ns) {
+        memset(&gpu_slot_owners[id], 0, sizeof(gpu_slot_owners[id]));
+        changed = true;
+    }
+    if (changed)
+        atomic64_inc(&gpu_slots_generation);
+    spin_unlock_irqrestore(&gpu_slots_lock, irq_flags);
+}
+
+static int gpu_slots_probe_enter(struct kretprobe_instance *instance,
+                                 struct pt_regs *regs)
+{
+    struct gpu_slot_probe_data *data = (void *)instance->data;
+
+    data->request = (const void *)regs->regs[2];
+    data->pid = task_tgid_nr(current);
+    data->start_ns = READ_ONCE(current->group_leader->start_boottime);
+    return 0;
+}
+
+static int gpu_slots_create_leave(struct kretprobe_instance *instance,
+                                  struct pt_regs *regs)
+{
+    const struct gpu_slot_probe_data *data = (const void *)instance->data;
+    u32 id = 0;
+
+    if (!regs_return_value(regs) && gpu_slots_read_id(data->request, sizeof(u32), &id))
+        gpu_slots_record(id, data->pid, data->start_ns);
+    return 0;
+}
+
+static int gpu_slots_submit_leave(struct kretprobe_instance *instance,
+                                  struct pt_regs *regs)
+{
+    const struct gpu_slot_probe_data *data = (const void *)instance->data;
+    u32 id = 0;
+
+    /* Publish only a vendor-accepted submit. An invalid ID must not be able to
+     * evict or impersonate another process's slot in this diagnostic map. */
+    if (!regs_return_value(regs) && gpu_slots_read_id(data->request, 0, &id))
+        gpu_slots_record(id, data->pid, data->start_ns);
+    return 0;
+}
+
+static int gpu_slots_destroy_leave(struct kretprobe_instance *instance,
+                                   struct pt_regs *regs)
+{
+    const struct gpu_slot_probe_data *data = (const void *)instance->data;
+    u32 id = 0;
+
+    if (!regs_return_value(regs) && gpu_slots_read_id(data->request, 0, &id))
+        gpu_slots_forget(id);
+    return 0;
+}
+
+static struct kretprobe gpu_slots_create_probe = {
+    .kp.symbol_name = "kgsl_ioctl_drawctxt_create",
+    .entry_handler = gpu_slots_probe_enter,
+    .handler = gpu_slots_create_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 64,
+};
+static struct kretprobe gpu_slots_destroy_probe = {
+    .kp.symbol_name = "kgsl_ioctl_drawctxt_destroy",
+    .entry_handler = gpu_slots_probe_enter,
+    .handler = gpu_slots_destroy_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 64,
+};
+static struct kretprobe gpu_slots_submit_probe = {
+    .kp.symbol_name = "kgsl_ioctl_submit_commands",
+    .entry_handler = gpu_slots_probe_enter,
+    .handler = gpu_slots_submit_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 128,
+};
+static struct kretprobe gpu_slots_legacy_probe = {
+    .kp.symbol_name = "kgsl_ioctl_rb_issueibcmds",
+    .entry_handler = gpu_slots_probe_enter,
+    .handler = gpu_slots_submit_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 128,
+};
+
+static int nbdriver_kgsl_slots_init(void)
+{
+    int ret;
+
+    gpu_slots_flags = 0;
+    gpu_slots_error = 0;
+    if (!kgsl_read_fn) {
+        ret = -EOPNOTSUPP;
+        goto fail;
+    }
+    ret = register_kretprobe(&gpu_slots_create_probe);
+    if (ret)
+        goto fail;
+    gpu_slots_flags |= NBDRIVER_GPU_SLOTS_CREATE_HOOK;
+    ret = register_kretprobe(&gpu_slots_destroy_probe);
+    if (ret)
+        goto unregister_create;
+    gpu_slots_flags |= NBDRIVER_GPU_SLOTS_DESTROY_HOOK;
+    if (!register_kretprobe(&gpu_slots_submit_probe))
+        gpu_slots_flags |= NBDRIVER_GPU_SLOTS_SUBMIT_HOOK;
+    if (!register_kretprobe(&gpu_slots_legacy_probe))
+        gpu_slots_flags |= NBDRIVER_GPU_SLOTS_LEGACY_HOOK;
+    gpu_slots_flags |= NBDRIVER_GPU_SLOTS_AVAILABLE;
+    WRITE_ONCE(gpu_slots_active, true);
+    return 0;
+
+unregister_create:
+    unregister_kretprobe(&gpu_slots_create_probe);
+fail:
+    gpu_slots_error = ret;
+    return ret;
+}
+
+static void nbdriver_kgsl_slots_exit(void)
+{
+    unsigned long irq_flags;
+
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_LEGACY_HOOK)
+        unregister_kretprobe(&gpu_slots_legacy_probe);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_SUBMIT_HOOK)
+        unregister_kretprobe(&gpu_slots_submit_probe);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_DESTROY_HOOK)
+        unregister_kretprobe(&gpu_slots_destroy_probe);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_CREATE_HOOK)
+        unregister_kretprobe(&gpu_slots_create_probe);
+    WRITE_ONCE(gpu_slots_active, false);
+    gpu_slots_flags = 0;
+    spin_lock_irqsave(&gpu_slots_lock, irq_flags);
+    memset(gpu_slot_owners, 0, sizeof(gpu_slot_owners));
+    atomic64_inc(&gpu_slots_generation);
+    spin_unlock_irqrestore(&gpu_slots_lock, irq_flags);
+}
+
+static u64 gpu_slots_missed(void)
+{
+    u64 missed = READ_ONCE(gpu_slots_create_probe.nmissed) +
+        READ_ONCE(gpu_slots_create_probe.kp.nmissed) +
+        READ_ONCE(gpu_slots_destroy_probe.nmissed) +
+        READ_ONCE(gpu_slots_destroy_probe.kp.nmissed);
+
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_SUBMIT_HOOK)
+        missed += READ_ONCE(gpu_slots_submit_probe.nmissed) +
+            READ_ONCE(gpu_slots_submit_probe.kp.nmissed);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_LEGACY_HOOK)
+        missed += READ_ONCE(gpu_slots_legacy_probe.nmissed) +
+            READ_ONCE(gpu_slots_legacy_probe.kp.nmissed);
+    return missed;
+}
+
+static long nbdriver_kgsl_slots_ioctl(unsigned long argument)
+{
+    struct nbdriver_gpu_slots_request *req;
+    struct task_struct *task;
+    unsigned long irq_flags;
+    u64 start_ns;
+    u32 id;
+    int ret = 0;
+
+    req = kzalloc(sizeof(*req), GFP_KERNEL);
+    if (!req)
+        return -ENOMEM;
+    if (copy_from_user(req, (void __user *)argument, sizeof(*req))) {
+        ret = -EFAULT;
+        goto out;
+    }
+    memset(req->slots, 0, sizeof(req->slots));
+    req->count = 0;
+    req->sample_ns = 0;
+    req->generation = atomic64_read(&gpu_slots_generation);
+    req->missed = gpu_slots_missed();
+    req->flags = READ_ONCE(gpu_slots_flags);
+    if (req->version != NBDRIVER_GPU_SLOTS_ABI_VERSION ||
+        req->size != sizeof(*req) || req->pid <= 0) {
+        ret = -EINVAL;
+        goto reply;
+    }
+    if (!READ_ONCE(gpu_slots_active)) {
+        ret = gpu_slots_error ? gpu_slots_error : -EOPNOTSUPP;
+        goto reply;
+    }
+    task = nbdriver_query_get_process(req->pid, req->expected_start_ns);
+    if (IS_ERR(task)) {
+        ret = PTR_ERR(task);
+        goto reply;
+    }
+    start_ns = READ_ONCE(task->start_boottime);
+    req->expected_start_ns = start_ns;
+    spin_lock_irqsave(&gpu_slots_lock, irq_flags);
+    for (id = 1; id < NBDRIVER_GPU_SLOTS_MAX; id++) {
+        if (gpu_slot_owners[id].pid == req->pid &&
+            gpu_slot_owners[id].start_ns == start_ns) {
+            req->slots[id / 64U] |= 1ULL << (id % 64U);
+            req->count++;
+        }
+    }
+    req->generation = atomic64_read(&gpu_slots_generation);
+    spin_unlock_irqrestore(&gpu_slots_lock, irq_flags);
+    req->sample_ns = ktime_get_ns();
+    nbdriver_query_put_process(task);
+reply:
+    req->error = ret;
+    if (copy_to_user((void __user *)argument, req, sizeof(*req)))
+        ret = -EFAULT;
+out:
+    kfree(req);
+    return ret;
+}
+/* ===== END src/features/nbdriver_gpu_slots.c ===== */
 
 /* ===== BEGIN src/features/nbdriver_gpu_visibility.c ===== */
 // SPDX-License-Identifier: GPL-2.0-only
@@ -3600,10 +3875,14 @@ static struct kprobe nbdriver_pidfd_probe;
 static struct kprobe nbdriver_kill_probe;
 static struct kprobe nbdriver_tgkill_probe;
 static struct kprobe nbdriver_tkill_probe;
+static struct kprobe nbdriver_sched_getattr_probe;
+static struct kprobe nbdriver_clock_gettime_probe;
 static bool nbdriver_pidfd_hooked;
 static bool nbdriver_kill_hooked;
 static bool nbdriver_tgkill_hooked;
 static bool nbdriver_tkill_hooked;
+static bool nbdriver_sched_getattr_hooked;
+static bool nbdriver_clock_gettime_hooked;
 static atomic64_t nbdriver_pidfd_hits = ATOMIC64_INIT(0);
 
 /* Proves from userspace that the pidfd probe really fires: the first
@@ -3633,10 +3912,25 @@ static bool nbdriver_pidfd_hidden(long pid)
     spin_lock_irqsave(&gpu_visibility_lock, flags);
     for (i = 0; i < ARRAY_SIZE(gpu_visibility_targets); i++) {
         target = &gpu_visibility_targets[i];
-        if (target->identity && target->number == (pid_t)pid &&
-            gpu_visibility_live(target)) {
+        if (!target->identity)
+            continue;
+        if (target->number != (pid_t)pid)
+            continue;
+        if (gpu_visibility_live(target)) {
             hidden = true;
             break;
+        }
+        /* The pid matches but the identity check failed: the stored
+         * start_boottime no longer describes the live task, which silently
+         * disables every oracle that shares this table. */
+        {
+            struct task_struct *live =
+                pid_task(target->identity, PIDTYPE_TGID);
+            u64 have = live ? READ_ONCE(live->start_boottime) : 0;
+
+            nbd_warn("stage=pid_oracle status=stale pid=%ld want=%llu have=%llu\n",
+                     (long)pid, (unsigned long long)target->start_ns,
+                     (unsigned long long)have);
         }
     }
     spin_unlock_irqrestore(&gpu_visibility_lock, flags);
@@ -3652,7 +3946,16 @@ static bool nbdriver_pidfd_hidden(long pid)
  * that is why the probe registered successfully but never fired. */
 static inline long nbdriver_syscall_arg0(struct pt_regs *regs)
 {
-    const struct pt_regs *inner = (const struct pt_regs *)(unsigned long)regs->regs[0];
+    /* A kprobe on __arm64_sys_<name> fires before the wrapper body runs, so
+     * x0 still holds the pointer the syscall entry passed in, not the first
+     * argument. SC_ARM64_REGS_TO_ARGS() only applies inside that body, after
+     * the pointer has already been dereferenced.
+     *
+     * Measured on device: regs->regs[0] is a kernel stack address
+     * (0xffffffc0...), and the real argument is one level below. Reading it
+     * as the argument yields a garbage pid. */
+    const struct pt_regs *inner =
+        (const struct pt_regs *)(unsigned long)regs->regs[0];
 
     if (!inner)
         return 0;
@@ -3675,8 +3978,13 @@ static int NBDRIVER_NO_CFI nbdriver_pidfd_open_pre(struct kprobe *probe, struct 
  * exist" through EPERM vs ESRCH. Report ESRCH so it matches the pidfd result. */
 static int NBDRIVER_NO_CFI nbdriver_kill_pre(struct kprobe *probe, struct pt_regs *regs)
 {
+    long pid = nbdriver_syscall_arg0(regs);
+    bool hit = nbdriver_pidfd_hidden(pid);
+
     (void)probe;
-    if (!nbdriver_pidfd_hidden(nbdriver_syscall_arg0(regs)))
+    if (atomic64_inc_return(&nbdriver_pidfd_hits) <= 3)
+        pr_info("nbpf: kill pid=%ld hidden=%d\n", pid, hit);
+    if (!hit)
         return 0;
     regs_set_return_value(regs, (unsigned long)-ESRCH);
     instruction_pointer_set(regs, procedure_link_pointer(regs));
@@ -3693,6 +4001,8 @@ static int NBDRIVER_NO_CFI nbdriver_tgkill_pre(struct kprobe *probe, struct pt_r
     long a0, a1;
 
     (void)probe;
+    /* See nbdriver_syscall_arg0(): x0 points at the inner pt_regs, so the
+     * tgid and tid live one level down. */
     inner = (const struct pt_regs *)(unsigned long)regs->regs[0];
     if (!inner)
         return 0;
@@ -3701,6 +4011,61 @@ static int NBDRIVER_NO_CFI nbdriver_tgkill_pre(struct kprobe *probe, struct pt_r
     if (!nbdriver_pidfd_hidden(a0) && !nbdriver_pidfd_hidden(a1))
         return 0;
     regs_set_return_value(regs, (unsigned long)-ESRCH);
+    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_pidfd_note_hit();
+    return 1;
+}
+
+/* sched_getattr(pid, attr, size, flags) answers the same existence question
+ * through a third path: an invisible target still yields EACCES ("exists, but
+ * you may not look") while kill() already claims ESRCH. Report the missing-pid
+ * error code instead, so both interfaces agree. pid 0 means "the caller" and
+ * must keep working. */
+static int NBDRIVER_NO_CFI nbdriver_sched_getattr_pre(struct kprobe *probe, struct pt_regs *regs)
+{
+    long pid;
+
+    (void)probe;
+    pid = nbdriver_syscall_arg0(regs);
+    if (pid <= 0 || !nbdriver_pidfd_hidden(pid))
+        return 0;
+    regs_set_return_value(regs, (unsigned long)-ESRCH);
+    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_pidfd_note_hit();
+    return 1;
+}
+
+/* process CPU clocks encode the pid in the clockid itself:
+ *
+ *   clockid = (~pid << 3) | 2
+ *
+ * so clock_gettime() is a fourth existence oracle - it succeeds and keeps
+ * advancing for a target that every other interface denies. Only clockids
+ * whose low three bits are 2 can name a process; decode the pid and match it
+ * against the same hide table. Filtering on the encoding first keeps the
+ * common CLOCK_MONOTONIC/CLOCK_REALTIME calls at one compare. A missing pid is
+ * reported as EINVAL, the error the kernel returns for an unknown dynamic
+ * clock id. */
+static int NBDRIVER_NO_CFI nbdriver_clock_gettime_pre(struct kprobe *probe, struct pt_regs *regs)
+{
+    const struct pt_regs *inner;
+    long clockid, pid;
+
+    (void)probe;
+    /* See nbdriver_syscall_arg0(): x0 points at the inner pt_regs. */
+    inner = (const struct pt_regs *)(unsigned long)regs->regs[0];
+    if (!inner)
+        return 0;
+    clockid = (long)inner->regs[0];
+    if ((clockid & 7) != 2)
+        return 0;
+    /* The clock id is a signed 32-bit value, so the shift must be arithmetic:
+     * (~pid << 3) | 2 for a real pid is negative, and a logical shift would
+     * widen the sign bits into a pid that never matches the hide table. */
+    pid = (long)(~((s32)((s64)clockid >> 3)));
+    if (pid <= 1 || !nbdriver_pidfd_hidden(pid))
+        return 0;
+    regs_set_return_value(regs, (unsigned long)-EINVAL);
     instruction_pointer_set(regs, procedure_link_pointer(regs));
     nbdriver_pidfd_note_hit();
     return 1;
@@ -3761,11 +4126,58 @@ static int nbdriver_pidfd_visibility_init(void)
         else
             nbdriver_tkill_probe.symbol_name = NULL;
     }
+    /* sched_getattr(pid, ...) reports EACCES for a hidden target while kill()
+     * already reports ESRCH; without this half the two disagree and the pair
+     * itself is the leak. */
+    if (nbdriver_ksym_lookup_optional("__arm64_sys_sched_getattr"))
+        nbdriver_sched_getattr_probe.symbol_name = "__arm64_sys_sched_getattr";
+    else if (nbdriver_ksym_lookup_optional("__do_sys_sched_getattr"))
+        nbdriver_sched_getattr_probe.symbol_name = "__do_sys_sched_getattr";
+    else if (nbdriver_ksym_lookup_optional("__se_sys_sched_getattr"))
+        nbdriver_sched_getattr_probe.symbol_name = "__se_sys_sched_getattr";
+    if (nbdriver_sched_getattr_probe.symbol_name) {
+        nbdriver_sched_getattr_probe.pre_handler = nbdriver_sched_getattr_pre;
+        if (register_kprobe(&nbdriver_sched_getattr_probe) == 0)
+            nbdriver_sched_getattr_hooked = true;
+        else
+            nbdriver_sched_getattr_probe.symbol_name = NULL;
+    }
+    nbd_info("stage=pid_oracle name=sched_getattr sym=%s hooked=%u\n",
+             nbdriver_sched_getattr_probe.symbol_name
+                 ? nbdriver_sched_getattr_probe.symbol_name : "none",
+             nbdriver_sched_getattr_hooked);
+    /* clock_gettime() is the fourth oracle: a process CPU clock keeps advancing
+     * for a pid the other interfaces deny. */
+    if (nbdriver_ksym_lookup_optional("__arm64_sys_clock_gettime"))
+        nbdriver_clock_gettime_probe.symbol_name = "__arm64_sys_clock_gettime";
+    else if (nbdriver_ksym_lookup_optional("__do_sys_clock_gettime"))
+        nbdriver_clock_gettime_probe.symbol_name = "__do_sys_clock_gettime";
+    else if (nbdriver_ksym_lookup_optional("__se_sys_clock_gettime"))
+        nbdriver_clock_gettime_probe.symbol_name = "__se_sys_clock_gettime";
+    if (nbdriver_clock_gettime_probe.symbol_name) {
+        nbdriver_clock_gettime_probe.pre_handler = nbdriver_clock_gettime_pre;
+        if (register_kprobe(&nbdriver_clock_gettime_probe) == 0)
+            nbdriver_clock_gettime_hooked = true;
+        else
+            nbdriver_clock_gettime_probe.symbol_name = NULL;
+    }
+    nbd_info("stage=pid_oracle name=clock_gettime sym=%s hooked=%u\n",
+             nbdriver_clock_gettime_probe.symbol_name
+                 ? nbdriver_clock_gettime_probe.symbol_name : "none",
+             nbdriver_clock_gettime_hooked);
     return 0;
 }
 
 static void nbdriver_pidfd_visibility_exit(void)
 {
+    if (nbdriver_clock_gettime_hooked) {
+        unregister_kprobe(&nbdriver_clock_gettime_probe);
+        nbdriver_clock_gettime_hooked = false;
+    }
+    if (nbdriver_sched_getattr_hooked) {
+        unregister_kprobe(&nbdriver_sched_getattr_probe);
+        nbdriver_sched_getattr_hooked = false;
+    }
     if (nbdriver_tkill_hooked) {
         unregister_kprobe(&nbdriver_tkill_probe);
         nbdriver_tkill_hooked = false;
@@ -3786,7 +4198,15 @@ static void nbdriver_pidfd_visibility_exit(void)
 
 static u32 nbdriver_pidfd_visibility_features(void)
 {
-    return READ_ONCE(nbdriver_pidfd_hooked) ? NBDRIVER_FEATURE_PIDFD_VISIBILITY : 0;
+    /* Every existence oracle shares one hide table and must answer with the
+     * same "no such pid" code. Report the feature only when all of them are
+     * intercepted: a partial set still lets a caller compare an ESRCH from
+     * kill() against an EACCES from sched_getattr(), which is exactly the
+     * signature this extension exists to remove. */
+    return (READ_ONCE(nbdriver_pidfd_hooked) && READ_ONCE(nbdriver_kill_hooked) &&
+            READ_ONCE(nbdriver_sched_getattr_hooked) &&
+            READ_ONCE(nbdriver_clock_gettime_hooked))
+        ? NBDRIVER_FEATURE_PIDFD_VISIBILITY : 0;
 }
 /* ===== END src/features/nbdriver_pidfd_visibility.c ===== */
 /* ===== BEGIN src/features/nbdriver_printk_visibility.c ===== */

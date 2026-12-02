@@ -588,6 +588,33 @@ struct nbdriver_gpu_visibility_request {
 #define NBDRIVER_IOC_GPU_VISIBILITY \
     _IOWR(NBDRIVER_IOC_MAGIC, 0x21, struct nbdriver_gpu_visibility_request)
 
+/* Read-only KGSL context ownership snapshot. Context IDs index the normal
+ * DEVICE_SHADOW records; callers must intersect this bitset with the shadow
+ * size actually reported by KGSL. No counter or vendor object is modified. */
+#define NBDRIVER_GPU_SLOTS_ABI_VERSION 1U
+#define NBDRIVER_GPU_SLOTS_MAX 2048U
+#define NBDRIVER_GPU_SLOTS_WORDS (NBDRIVER_GPU_SLOTS_MAX / 64U)
+#define NBDRIVER_GPU_SLOTS_AVAILABLE      (1U << 0)
+#define NBDRIVER_GPU_SLOTS_CREATE_HOOK    (1U << 1)
+#define NBDRIVER_GPU_SLOTS_DESTROY_HOOK   (1U << 2)
+#define NBDRIVER_GPU_SLOTS_SUBMIT_HOOK    (1U << 3)
+#define NBDRIVER_GPU_SLOTS_LEGACY_HOOK    (1U << 4)
+struct nbdriver_gpu_slots_request {
+    nbdriver_u32 version;
+    nbdriver_u32 size;
+    nbdriver_s32 pid;
+    nbdriver_u32 flags;
+    nbdriver_u64 expected_start_ns;
+    nbdriver_u64 sample_ns;
+    nbdriver_u64 generation;
+    nbdriver_u64 missed;
+    nbdriver_u32 count;
+    nbdriver_s32 error;
+    nbdriver_u64 slots[NBDRIVER_GPU_SLOTS_WORDS];
+};
+#define NBDRIVER_IOC_GPU_SLOTS \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x31, struct nbdriver_gpu_slots_request)
+
 /* Downlink capture, additive ABI 5. Payloads stay encrypted/raw. IPv4
  * addresses are network order; ports and other integers are host order.
  * UID matching includes every socket with the target's real UID; it is not

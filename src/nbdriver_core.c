@@ -230,6 +230,7 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 	case NBDRIVER_IOC_FD_SEEK:
 	case NBDRIVER_IOC_GPU_SYNC:
 	case NBDRIVER_IOC_GPU_VISIBILITY:
+	case NBDRIVER_IOC_GPU_SLOTS:
 	case NBDRIVER_IOC_GPU_INFO:
 	case NBDRIVER_IOC_GPU_PROPERTIES:
 	case NBDRIVER_IOC_RANDOM:
