@@ -822,14 +822,16 @@ static int nbdriver_readv_entry_valid(const struct nbdriver_readv_entry *entry)
 long nbdriver_readv_ioctl(unsigned long argument)
 {
 	struct nbdriver_readv_request req;
+	struct nbdriver_readv_entry inline_entries[8];
 	struct nbdriver_readv_entry *entries;
 	struct task_struct *task = NULL;
 	struct mm_struct *mm = NULL;
 	struct pid *id;
 	u64 total = 0;
+	u8 inline_bytes[256];
 	u8 *bytes = NULL;
 	size_t array_size;
-	u32 i;
+	u32 i, chunk_size = 0;
 	int ret = 0;
 
 	if (!nbdriver_sf_read_caller() && !capable(CAP_SYS_PTRACE))
@@ -839,7 +841,9 @@ long nbdriver_readv_ioctl(unsigned long argument)
 	if (req.pid <= 0 || !req.entries || !req.count || req.count > NBDRIVER_READV_MAX)
 		return -EINVAL;
 	array_size = req.count * sizeof(*entries);
-	entries = kvmalloc(array_size, GFP_KERNEL);
+	/* Most character metadata batches fit on the bounded stack buffers. */
+	entries = req.count <= ARRAY_SIZE(inline_entries) ? inline_entries :
+		kvmalloc(array_size, GFP_KERNEL);
 	if (!entries)
 		return -ENOMEM;
 	if (copy_from_user(entries, u64_to_user_ptr(req.entries), array_size)) {
@@ -852,14 +856,19 @@ long nbdriver_readv_ioctl(unsigned long argument)
 		entries[i].copied = 0;
 		entries[i].error = nbdriver_readv_entry_valid(&entries[i]);
 		entries[i].failed_address = entries[i].error ? entries[i].address : 0;
-		if (!entries[i].error)
+		if (!entries[i].error) {
 			total += entries[i].size;
+			chunk_size = max_t(u32, chunk_size,
+				min_t(u32, entries[i].size, NBDRIVER_READ_MAX));
+		}
 	}
 	if (total > NBDRIVER_READV_TOTAL_MAX) {
 		ret = -E2BIG;
 		goto report;
 	}
-	bytes = kvmalloc(NBDRIVER_READ_MAX, GFP_KERNEL);
+	/* Only copy bytes reported by the read; no uninitialized stack data escapes. */
+	bytes = chunk_size <= sizeof(inline_bytes) ? inline_bytes :
+		kvmalloc(chunk_size, GFP_KERNEL);
 	if (!bytes) {
 		ret = -ENOMEM;
 		goto report;
@@ -929,9 +938,11 @@ long nbdriver_readv_ioctl(unsigned long argument)
 		mmput(mm);
 	if (task)
 		put_task_struct(task);
-	kvfree(bytes);
+	if (bytes != inline_bytes)
+		kvfree(bytes);
  free_entries:
-	kvfree(entries);
+	if (entries != inline_entries)
+		kvfree(entries);
 	/* Successful batch dispatch returns 0; callers inspect each entry.error. */
 	return ret;
 }
