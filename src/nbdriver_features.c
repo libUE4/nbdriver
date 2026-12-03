@@ -2566,6 +2566,9 @@ static void gpu_shadow_view_open(struct vm_area_struct *vma)
         atomic_inc(&gpu_shadow_view_mappings);
 }
 
+/* Referenced by the assembly tail callback below; keep its C prototype. */
+struct module *gpu_shadow_view_close_run(struct vm_area_struct *vma);
+
 __visible __used noinline struct module *gpu_shadow_view_close_run(struct vm_area_struct *vma)
 {
     (void)vma;
