@@ -9,6 +9,7 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/srcu.h>
+#include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
 #include "nbdriver_log.h"
 #include "nbdriver_task_layout.h"
