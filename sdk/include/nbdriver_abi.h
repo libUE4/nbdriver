@@ -599,6 +599,9 @@ struct nbdriver_gpu_visibility_request {
 #define NBDRIVER_GPU_SLOTS_DESTROY_HOOK   (1U << 2)
 #define NBDRIVER_GPU_SLOTS_SUBMIT_HOOK    (1U << 3)
 #define NBDRIVER_GPU_SLOTS_LEGACY_HOOK    (1U << 4)
+#define NBDRIVER_GPU_SLOTS_COMMAND_HOOK   (1U << 5)
+#define NBDRIVER_GPU_SLOTS_RECURRING_HOOK (1U << 6)
+#define NBDRIVER_GPU_SLOTS_AUX_HOOK       (1U << 7)
 struct nbdriver_gpu_slots_request {
     nbdriver_u32 version;
     nbdriver_u32 size;

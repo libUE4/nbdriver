@@ -11,6 +11,7 @@ int nbdriver_runtime_init(void);
 void nbdriver_runtime_exit(void);
 long nbdriver_runtime_ioctl(unsigned long argument);
 long nbdriver_runtime_control_ioctl(unsigned long argument);
+/* Atomic-context-safe flag snapshot; does not pin a session or take a mutex. */
 bool nbdriver_runtime_quiesced(void);
 u32 nbdriver_runtime_features(void);
 

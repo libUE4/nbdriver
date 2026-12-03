@@ -34,6 +34,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <asm/memory.h>
+#include <asm/ptrace.h>
 #include "nbdriver_abi.h"
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
@@ -43,6 +44,20 @@
 #include "nbdriver_metadata_helpers.h"
 #include "nbdriver_query.h"
 #include "nbdriver_read.h"
+
+/* A kprobe pre-handler that skips a function must emulate RET, including
+ * clearing the saved branch type. An indirect call can enter the probe with
+ * PSTATE.BTYPE=C; resuming at LR with that state makes BTI check the ordinary
+ * instruction after the call as a landing pad and panic the kernel. Do not
+ * disable BTI/CFI globally or change the incoming state on non-skipped paths.
+ */
+static void nbdriver_kprobe_emulate_return(struct pt_regs *regs,
+                                         unsigned long value)
+{
+    regs_set_return_value(regs, value);
+    regs->pstate &= ~PSR_BTYPE_MASK;
+    instruction_pointer_set(regs, procedure_link_pointer(regs));
+}
 
 static struct file *(*metadata_fget)(struct task_struct *, unsigned int);
 static __typeof__(&vfs_getattr) metadata_getattr;
@@ -77,6 +92,7 @@ static u32 nbdriver_proc_visibility_features(void);
 static int nbdriver_kgsl_slots_init(void);
 static void nbdriver_kgsl_slots_exit(void);
 static long nbdriver_kgsl_slots_ioctl(unsigned long argument);
+static void gpu_shadow_view_kick(void);
 int nbdriver_metadata_init(void)
 {
 	metadata_fget = (__typeof__(metadata_fget))nbdriver_ksym_lookup_optional("fget_task");
@@ -1964,6 +1980,7 @@ struct gpu_slot_owner {
 struct gpu_slot_probe_data {
     const void *request;
     pid_t pid;
+    u32 id;
     u64 start_ns;
 };
 static struct gpu_slot_owner gpu_slot_owners[NBDRIVER_GPU_SLOTS_MAX];
@@ -1994,6 +2011,8 @@ static void gpu_slots_record(u32 id, pid_t pid, u64 start_ns)
     if (changed)
         atomic64_inc(&gpu_slots_generation);
     spin_unlock_irqrestore(&gpu_slots_lock, irq_flags);
+    if (changed)
+        gpu_shadow_view_kick();
 }
 
 static void gpu_slots_forget(u32 id)
@@ -2013,14 +2032,49 @@ static void gpu_slots_forget(u32 id)
     spin_unlock_irqrestore(&gpu_slots_lock, irq_flags);
 }
 
-static int gpu_slots_probe_enter(struct kretprobe_instance *instance,
-                                 struct pt_regs *regs)
+static void gpu_slots_capture_identity(struct gpu_slot_probe_data *data,
+                                       struct pt_regs *regs)
+{
+    data->request = (const void *)regs->regs[2];
+    data->pid = task_tgid_nr(current);
+    data->id = 0;
+    data->start_ns = READ_ONCE(current->group_leader->start_boottime);
+}
+
+static int gpu_slots_create_enter(struct kretprobe_instance *instance,
+                                  struct pt_regs *regs)
+{
+    gpu_slots_capture_identity((void *)instance->data, regs);
+    return 0;
+}
+
+static int gpu_slots_submit0_enter(struct kretprobe_instance *instance,
+                                   struct pt_regs *regs)
 {
     struct gpu_slot_probe_data *data = (void *)instance->data;
 
-    data->request = (const void *)regs->regs[2];
-    data->pid = task_tgid_nr(current);
-    data->start_ns = READ_ONCE(current->group_leader->start_boottime);
+    gpu_slots_capture_identity(data, regs);
+    (void)gpu_slots_read_id(data->request, 0, &data->id);
+    return 0;
+}
+
+static int gpu_slots_command_enter(struct kretprobe_instance *instance,
+                                   struct pt_regs *regs)
+{
+    struct gpu_slot_probe_data *data = (void *)instance->data;
+
+    gpu_slots_capture_identity(data, regs);
+    (void)gpu_slots_read_id(data->request, 0x38, &data->id);
+    return 0;
+}
+
+static int gpu_slots_aux_enter(struct kretprobe_instance *instance,
+                               struct pt_regs *regs)
+{
+    struct gpu_slot_probe_data *data = (void *)instance->data;
+
+    gpu_slots_capture_identity(data, regs);
+    (void)gpu_slots_read_id(data->request, 0x28, &data->id);
     return 0;
 }
 
@@ -2039,12 +2093,10 @@ static int gpu_slots_submit_leave(struct kretprobe_instance *instance,
                                   struct pt_regs *regs)
 {
     const struct gpu_slot_probe_data *data = (const void *)instance->data;
-    u32 id = 0;
-
     /* Publish only a vendor-accepted submit. An invalid ID must not be able to
      * evict or impersonate another process's slot in this diagnostic map. */
-    if (!regs_return_value(regs) && gpu_slots_read_id(data->request, 0, &id))
-        gpu_slots_record(id, data->pid, data->start_ns);
+    if (!regs_return_value(regs) && data->id)
+        gpu_slots_record(data->id, data->pid, data->start_ns);
     return 0;
 }
 
@@ -2061,31 +2113,52 @@ static int gpu_slots_destroy_leave(struct kretprobe_instance *instance,
 
 static struct kretprobe gpu_slots_create_probe = {
     .kp.symbol_name = "kgsl_ioctl_drawctxt_create",
-    .entry_handler = gpu_slots_probe_enter,
+    .entry_handler = gpu_slots_create_enter,
     .handler = gpu_slots_create_leave,
     .data_size = sizeof(struct gpu_slot_probe_data),
     .maxactive = 64,
 };
 static struct kretprobe gpu_slots_destroy_probe = {
     .kp.symbol_name = "kgsl_ioctl_drawctxt_destroy",
-    .entry_handler = gpu_slots_probe_enter,
+    .entry_handler = gpu_slots_submit0_enter,
     .handler = gpu_slots_destroy_leave,
     .data_size = sizeof(struct gpu_slot_probe_data),
     .maxactive = 64,
 };
 static struct kretprobe gpu_slots_submit_probe = {
     .kp.symbol_name = "kgsl_ioctl_submit_commands",
-    .entry_handler = gpu_slots_probe_enter,
+    .entry_handler = gpu_slots_submit0_enter,
     .handler = gpu_slots_submit_leave,
     .data_size = sizeof(struct gpu_slot_probe_data),
     .maxactive = 128,
 };
 static struct kretprobe gpu_slots_legacy_probe = {
     .kp.symbol_name = "kgsl_ioctl_rb_issueibcmds",
-    .entry_handler = gpu_slots_probe_enter,
+    .entry_handler = gpu_slots_submit0_enter,
     .handler = gpu_slots_submit_leave,
     .data_size = sizeof(struct gpu_slot_probe_data),
     .maxactive = 128,
+};
+static struct kretprobe gpu_slots_command_probe = {
+    .kp.symbol_name = "kgsl_ioctl_gpu_command",
+    .entry_handler = gpu_slots_command_enter,
+    .handler = gpu_slots_submit_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 128,
+};
+static struct kretprobe gpu_slots_recurring_probe = {
+    .kp.symbol_name = "kgsl_ioctl_recurring_command",
+    .entry_handler = gpu_slots_aux_enter,
+    .handler = gpu_slots_submit_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 64,
+};
+static struct kretprobe gpu_slots_aux_probe = {
+    .kp.symbol_name = "kgsl_ioctl_gpu_aux_command",
+    .entry_handler = gpu_slots_aux_enter,
+    .handler = gpu_slots_submit_leave,
+    .data_size = sizeof(struct gpu_slot_probe_data),
+    .maxactive = 64,
 };
 
 static int nbdriver_kgsl_slots_init(void)
@@ -2110,6 +2183,12 @@ static int nbdriver_kgsl_slots_init(void)
         gpu_slots_flags |= NBDRIVER_GPU_SLOTS_SUBMIT_HOOK;
     if (!register_kretprobe(&gpu_slots_legacy_probe))
         gpu_slots_flags |= NBDRIVER_GPU_SLOTS_LEGACY_HOOK;
+    if (!register_kretprobe(&gpu_slots_command_probe))
+        gpu_slots_flags |= NBDRIVER_GPU_SLOTS_COMMAND_HOOK;
+    if (!register_kretprobe(&gpu_slots_recurring_probe))
+        gpu_slots_flags |= NBDRIVER_GPU_SLOTS_RECURRING_HOOK;
+    if (!register_kretprobe(&gpu_slots_aux_probe))
+        gpu_slots_flags |= NBDRIVER_GPU_SLOTS_AUX_HOOK;
     gpu_slots_flags |= NBDRIVER_GPU_SLOTS_AVAILABLE;
     WRITE_ONCE(gpu_slots_active, true);
     return 0;
@@ -2125,6 +2204,12 @@ static void nbdriver_kgsl_slots_exit(void)
 {
     unsigned long irq_flags;
 
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_AUX_HOOK)
+        unregister_kretprobe(&gpu_slots_aux_probe);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_RECURRING_HOOK)
+        unregister_kretprobe(&gpu_slots_recurring_probe);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_COMMAND_HOOK)
+        unregister_kretprobe(&gpu_slots_command_probe);
     if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_LEGACY_HOOK)
         unregister_kretprobe(&gpu_slots_legacy_probe);
     if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_SUBMIT_HOOK)
@@ -2154,6 +2239,15 @@ static u64 gpu_slots_missed(void)
     if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_LEGACY_HOOK)
         missed += READ_ONCE(gpu_slots_legacy_probe.nmissed) +
             READ_ONCE(gpu_slots_legacy_probe.kp.nmissed);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_COMMAND_HOOK)
+        missed += READ_ONCE(gpu_slots_command_probe.nmissed) +
+            READ_ONCE(gpu_slots_command_probe.kp.nmissed);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_RECURRING_HOOK)
+        missed += READ_ONCE(gpu_slots_recurring_probe.nmissed) +
+            READ_ONCE(gpu_slots_recurring_probe.kp.nmissed);
+    if (gpu_slots_flags & NBDRIVER_GPU_SLOTS_AUX_HOOK)
+        missed += READ_ONCE(gpu_slots_aux_probe.nmissed) +
+            READ_ONCE(gpu_slots_aux_probe.kp.nmissed);
     return missed;
 }
 
@@ -2275,6 +2369,30 @@ static bool gpu_visibility_number(const char *name, int length)
     return hidden;
 }
 
+static bool gpu_visibility_task_hidden(struct task_struct *task)
+{
+    const pid_t number = task_tgid_nr(task);
+    const u64 start_ns = READ_ONCE(task->group_leader->start_boottime);
+    unsigned long flags;
+    unsigned int i;
+    bool hidden = false;
+
+    rcu_read_lock();
+    spin_lock_irqsave(&gpu_visibility_lock, flags);
+    for (i = 0; i < ARRAY_SIZE(gpu_visibility_targets); i++) {
+        const struct gpu_visibility_target *target = &gpu_visibility_targets[i];
+
+        if (target->identity && target->number == number &&
+            target->start_ns == start_ns && gpu_visibility_live(target)) {
+            hidden = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&gpu_visibility_lock, flags);
+    rcu_read_unlock();
+    return hidden;
+}
+
 /* Called under RCU. A matching parent must be in sysfs/debugfs, have the
  * exact proc/pagetables name, and be directly below a KGSL root. */
 static bool gpu_visibility_parent(const struct dentry *parent)
@@ -2378,8 +2496,7 @@ static struct kretprobe gpu_visibility_iter_probe = {
 
 static int gpu_visibility_return_enoent(struct pt_regs *regs)
 {
-    regs->regs[0] = (unsigned long)-ENOENT;
-    regs->pc = regs->regs[30];
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ENOENT);
     atomic64_inc(&gpu_visibility_access_hits);
     return 1;
 }
@@ -2407,6 +2524,256 @@ static struct kprobe gpu_visibility_open_probe = {
 static struct kprobe gpu_visibility_getattr_probe = {
     .symbol_name = "security_inode_getattr", .pre_handler = gpu_visibility_getattr_pre,
 };
+
+/* A DEVICE_SHADOW opened O_RDONLY is a diagnostic/global observer, not a GPU
+ * submission channel. Give only those mappings a read-only mirror with hidden
+ * process slots zeroed. O_RDWR mappings used by EGL/Vulkan and games retain the
+ * vendor memstore unchanged, so this path cannot alter rendering or fences. */
+#define GPU_SHADOW_VIEW_ORDER 4U
+#define GPU_SHADOW_VIEW_BYTES (PAGE_SIZE << GPU_SHADOW_VIEW_ORDER)
+#define GPU_SHADOW_SLOT_STRIDE 40U
+#define GPU_SHADOW_SPECIAL_PGOFF 0xeffffUL
+struct gpu_shadow_mmap_data {
+    struct vm_area_struct *vma;
+    bool candidate;
+};
+static unsigned long gpu_shadow_view_buffer;
+static const void *gpu_shadow_source;
+static size_t gpu_shadow_bytes;
+static DEFINE_SPINLOCK(gpu_shadow_view_lock);
+static atomic_t gpu_shadow_view_mappings = ATOMIC_INIT(0);
+static bool gpu_shadow_view_active;
+static struct nbdriver_delayed_work gpu_shadow_view_work;
+
+static vm_fault_t gpu_shadow_view_fault(struct vm_fault *vmf)
+{
+    const unsigned long offset = vmf->address - vmf->vma->vm_start;
+    struct page *page;
+
+    if (!READ_ONCE(gpu_shadow_view_active) ||
+        offset >= READ_ONCE(gpu_shadow_bytes) || offset >= GPU_SHADOW_VIEW_BYTES)
+        return VM_FAULT_SIGBUS;
+    page = virt_to_page((void *)(gpu_shadow_view_buffer + (offset & PAGE_MASK)));
+    get_page(page);
+    vmf->page = page;
+    return 0;
+}
+
+static void gpu_shadow_view_open(struct vm_area_struct *vma)
+{
+    (void)vma;
+    if (try_module_get(THIS_MODULE))
+        atomic_inc(&gpu_shadow_view_mappings);
+}
+
+/* Referenced by the assembly tail callback below; keep its C prototype. */
+struct module *gpu_shadow_view_close_run(struct vm_area_struct *vma);
+
+__visible __used noinline struct module *gpu_shadow_view_close_run(struct vm_area_struct *vma)
+{
+    (void)vma;
+    atomic_dec(&gpu_shadow_view_mappings);
+    return THIS_MODULE;
+}
+
+/* The final module_put must be a tail branch: the last VMA may release the
+ * module reference that protects this callback's own text. */
+static __naked void gpu_shadow_view_close(struct vm_area_struct *vma)
+{
+    asm volatile(
+        ".inst 0xd503245f\n"
+        ".inst 0xd503233f\n"
+        "stp x29, x30, [sp, #-16]!\n"
+        "mov x29, sp\n"
+        "bl gpu_shadow_view_close_run\n"
+        "ldp x29, x30, [sp], #16\n"
+        ".inst 0xd50323bf\n"
+        "b module_put\n");
+}
+
+static const struct vm_operations_struct gpu_shadow_view_ops = {
+    .open = gpu_shadow_view_open,
+    .close = gpu_shadow_view_close,
+    .fault = gpu_shadow_view_fault,
+};
+
+static void gpu_shadow_hidden_slots(u64 hidden[NBDRIVER_GPU_SLOTS_WORDS])
+{
+    unsigned long visibility_flags, slots_flags;
+    unsigned int id, target_index;
+
+    memset(hidden, 0, sizeof(u64) * NBDRIVER_GPU_SLOTS_WORDS);
+    rcu_read_lock();
+    spin_lock_irqsave(&gpu_visibility_lock, visibility_flags);
+    spin_lock_irqsave(&gpu_slots_lock, slots_flags);
+    for (id = 1; id < NBDRIVER_GPU_SLOTS_MAX; id++) {
+        const struct gpu_slot_owner *owner = &gpu_slot_owners[id];
+
+        if (!owner->pid || !owner->start_ns)
+            continue;
+        for (target_index = 0; target_index < ARRAY_SIZE(gpu_visibility_targets); target_index++) {
+            const struct gpu_visibility_target *target = &gpu_visibility_targets[target_index];
+
+            if (target->identity && target->number == owner->pid &&
+                target->start_ns == owner->start_ns && gpu_visibility_live(target)) {
+                hidden[id / 64U] |= 1ULL << (id % 64U);
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&gpu_slots_lock, slots_flags);
+    spin_unlock_irqrestore(&gpu_visibility_lock, visibility_flags);
+    rcu_read_unlock();
+}
+
+static void gpu_shadow_view_refresh(struct work_struct *work)
+{
+    u64 hidden[NBDRIVER_GPU_SLOTS_WORDS];
+    const unsigned char *source;
+    unsigned char *destination = (unsigned char *)gpu_shadow_view_buffer;
+    unsigned long flags;
+    size_t bytes, slots, i;
+    unsigned char record[GPU_SHADOW_SLOT_STRIDE];
+
+    (void)work;
+    spin_lock_irqsave(&gpu_shadow_view_lock, flags);
+    source = gpu_shadow_source;
+    bytes = gpu_shadow_bytes;
+    spin_unlock_irqrestore(&gpu_shadow_view_lock, flags);
+    if (!READ_ONCE(gpu_shadow_view_active) || !source || !bytes ||
+        bytes > GPU_SHADOW_VIEW_BYTES)
+        return;
+    gpu_shadow_hidden_slots(hidden);
+    slots = bytes / GPU_SHADOW_SLOT_STRIDE;
+    for (i = 0; i < slots; i++) {
+        unsigned char *out = destination + i * GPU_SHADOW_SLOT_STRIDE;
+
+        if (i < NBDRIVER_GPU_SLOTS_MAX &&
+            (hidden[i / 64U] & (1ULL << (i % 64U)))) {
+            memset(out, 0, GPU_SHADOW_SLOT_STRIDE);
+        } else if (kgsl_nofault(record, source + i * GPU_SHADOW_SLOT_STRIDE,
+                                sizeof(record))) {
+            memset(out, 0, GPU_SHADOW_SLOT_STRIDE);
+        } else {
+            memcpy(out, record, sizeof(record));
+        }
+    }
+    if (slots * GPU_SHADOW_SLOT_STRIDE < bytes) {
+        const size_t offset = slots * GPU_SHADOW_SLOT_STRIDE;
+        const size_t tail = bytes - offset;
+
+        if (kgsl_nofault(destination + offset, source + offset, tail))
+            memset(destination + offset, 0, tail);
+    }
+    smp_wmb();
+    if (READ_ONCE(gpu_shadow_view_active) &&
+        atomic_read(&gpu_shadow_view_mappings) > 0 &&
+        READ_ONCE(gpu_visibility_count) > 0)
+        nbdriver_schedule_delayed_work(&gpu_shadow_view_work,
+            max_t(unsigned long, 1UL, HZ / 250UL));
+}
+
+static void gpu_shadow_view_kick(void)
+{
+    if (READ_ONCE(gpu_shadow_view_active) &&
+        atomic_read(&gpu_shadow_view_mappings) > 0)
+        nbdriver_schedule_delayed_work(&gpu_shadow_view_work, 0);
+}
+
+static int gpu_shadow_mmap_enter(struct kretprobe_instance *instance,
+                                 struct pt_regs *regs)
+{
+    struct gpu_shadow_mmap_data *data = (void *)instance->data;
+    const struct file *file = (const struct file *)(unsigned long)regs->regs[0];
+    struct vm_area_struct *vma = (void *)(unsigned long)regs->regs[1];
+
+    data->vma = vma;
+    data->candidate = file && vma && READ_ONCE(gpu_visibility_count) &&
+        (file->f_flags & O_ACCMODE) == O_RDONLY &&
+        vma->vm_pgoff == GPU_SHADOW_SPECIAL_PGOFF &&
+        !gpu_visibility_task_hidden(current);
+    return data->candidate ? 0 : 1;
+}
+
+static int gpu_shadow_mmap_leave(struct kretprobe_instance *instance,
+                                 struct pt_regs *regs)
+{
+    struct gpu_shadow_mmap_data *data = (void *)instance->data;
+    struct vm_area_struct *vma = data->vma;
+    const void *memdesc, *host = NULL;
+    unsigned long flags;
+    u64 size = 0;
+    size_t length;
+
+    if (regs_return_value(regs) || !data->candidate || !vma ||
+        !READ_ONCE(gpu_shadow_view_active))
+        return 0;
+    length = vma->vm_end - vma->vm_start;
+    memdesc = READ_ONCE(vma->vm_private_data);
+    if (!memdesc || !length || length > GPU_SHADOW_VIEW_BYTES ||
+        kgsl_nofault(&host, (const char *)memdesc + 0x8, sizeof(host)) ||
+        kgsl_nofault(&size, (const char *)memdesc + 0x28, sizeof(size)) ||
+        !host || size != length || !try_module_get(THIS_MODULE))
+        return 0;
+    if (atomic_read(&gpu_shadow_view_mappings) == 0)
+        memset((void *)gpu_shadow_view_buffer, 0, length);
+    spin_lock_irqsave(&gpu_shadow_view_lock, flags);
+    gpu_shadow_source = host;
+    gpu_shadow_bytes = length;
+    spin_unlock_irqrestore(&gpu_shadow_view_lock, flags);
+    vma->vm_private_data = NULL;
+    vma->vm_ops = &gpu_shadow_view_ops;
+    atomic_inc(&gpu_shadow_view_mappings);
+    gpu_shadow_view_kick();
+    return 0;
+}
+
+static struct kretprobe gpu_shadow_mmap_probe = {
+    .kp.symbol_name = "kgsl_mmap",
+    .entry_handler = gpu_shadow_mmap_enter,
+    .handler = gpu_shadow_mmap_leave,
+    .data_size = sizeof(struct gpu_shadow_mmap_data),
+    .maxactive = 64,
+};
+
+static int gpu_shadow_view_init(void)
+{
+    int ret;
+
+    gpu_shadow_view_buffer = __get_free_pages(GFP_KERNEL | __GFP_ZERO,
+                                               GPU_SHADOW_VIEW_ORDER);
+    if (!gpu_shadow_view_buffer)
+        return -ENOMEM;
+    ret = nbdriver_delayed_work_init(&gpu_shadow_view_work,
+                                     gpu_shadow_view_refresh);
+    if (ret)
+        goto free_buffer;
+    ret = register_kretprobe(&gpu_shadow_mmap_probe);
+    if (ret)
+        goto drop_work;
+    WRITE_ONCE(gpu_shadow_view_active, true);
+    return 0;
+
+drop_work:
+    nbdriver_delayed_work_destroy(&gpu_shadow_view_work);
+free_buffer:
+    free_pages(gpu_shadow_view_buffer, GPU_SHADOW_VIEW_ORDER);
+    gpu_shadow_view_buffer = 0;
+    return ret;
+}
+
+static void gpu_shadow_view_exit(void)
+{
+    WRITE_ONCE(gpu_shadow_view_active, false);
+    unregister_kretprobe(&gpu_shadow_mmap_probe);
+    nbdriver_delayed_work_destroy(&gpu_shadow_view_work);
+    if (gpu_shadow_view_buffer) {
+        free_pages(gpu_shadow_view_buffer, GPU_SHADOW_VIEW_ORDER);
+        gpu_shadow_view_buffer = 0;
+    }
+    gpu_shadow_source = NULL;
+    gpu_shadow_bytes = 0;
+}
 
 static void gpu_visibility_reap(struct work_struct *work);
 static struct nbdriver_delayed_work gpu_visibility_work;
@@ -2448,10 +2815,15 @@ void nbdriver_kgsl_visibility_init(void)
     ret = register_kprobe(&gpu_visibility_getattr_probe);
     if (ret)
         goto drop_open;
+    ret = gpu_shadow_view_init();
+    if (ret)
+        goto drop_getattr;
     WRITE_ONCE(gpu_visibility_active, true);
     gpu_visibility_error = 0;
     nbdriver_schedule_delayed_work(&gpu_visibility_work, HZ);
     return;
+drop_getattr:
+    unregister_kprobe(&gpu_visibility_getattr_probe);
 drop_open:
     unregister_kprobe(&gpu_visibility_open_probe);
 drop_iter:
@@ -2466,6 +2838,7 @@ void nbdriver_kgsl_visibility_exit(void)
     unsigned int i;
     if (READ_ONCE(gpu_visibility_active)) {
         WRITE_ONCE(gpu_visibility_active, false);
+        gpu_shadow_view_exit();
         nbdriver_delayed_work_destroy(&gpu_visibility_work);
         unregister_kprobe(&gpu_visibility_getattr_probe);
         unregister_kprobe(&gpu_visibility_open_probe);
@@ -2479,7 +2852,8 @@ void nbdriver_kgsl_visibility_exit(void)
 }
 u32 nbdriver_kgsl_visibility_features(void)
 {
-    return READ_ONCE(gpu_visibility_active) ? NBDRIVER_FEATURE_GPU_VISIBILITY : 0;
+    return READ_ONCE(gpu_visibility_active) && READ_ONCE(gpu_shadow_view_active) &&
+        READ_ONCE(gpu_slots_active) ? NBDRIVER_FEATURE_GPU_VISIBILITY : 0;
 }
 long nbdriver_kgsl_visibility_ioctl(unsigned long argument)
 {
@@ -2505,7 +2879,9 @@ long nbdriver_kgsl_visibility_ioctl(unsigned long argument)
         req.expected_start_ns = READ_ONCE(task->start_boottime);
         identity = get_pid(task_tgid(task));
     }
-    if (req.operation == NBDRIVER_GPU_VISIBILITY_HIDE && !READ_ONCE(gpu_visibility_active)) {
+    if (req.operation == NBDRIVER_GPU_VISIBILITY_HIDE &&
+        (!READ_ONCE(gpu_visibility_active) || !READ_ONCE(gpu_shadow_view_active) ||
+         !READ_ONCE(gpu_slots_active))) {
         ret = gpu_visibility_error ? gpu_visibility_error : -EOPNOTSUPP;
         goto reply;
     }
@@ -2538,6 +2914,7 @@ long nbdriver_kgsl_visibility_ioctl(unsigned long argument)
         }
     }
     spin_unlock_irqrestore(&gpu_visibility_lock, flags);
+    gpu_shadow_view_kick();
 reply:
     put_pid(identity);
     put_pid(drop);
@@ -2550,7 +2927,9 @@ reply:
     req.missed = READ_ONCE(gpu_visibility_iter_probe.nmissed) +
         READ_ONCE(gpu_visibility_iter_probe.kp.nmissed) +
         READ_ONCE(gpu_visibility_open_probe.nmissed) +
-        READ_ONCE(gpu_visibility_getattr_probe.nmissed);
+        READ_ONCE(gpu_visibility_getattr_probe.nmissed) +
+        READ_ONCE(gpu_shadow_mmap_probe.nmissed) +
+        READ_ONCE(gpu_shadow_mmap_probe.kp.nmissed);
     req.error = ret;
     if (copy_to_user((void __user *)argument, &req, sizeof(req)))
         return -EFAULT;
@@ -2794,8 +3173,7 @@ static bool nbdriver_devpts_match_inode(const struct inode *inode)
 
 static int NBDRIVER_NO_CFI nbdriver_devpts_return_enoent(struct pt_regs *regs)
 {
-	regs_set_return_value(regs, (unsigned long)-ENOENT);
-	instruction_pointer_set(regs, procedure_link_pointer(regs));
+	nbdriver_kprobe_emulate_return(regs, (unsigned long)-ENOENT);
 	return 1;
 }
 
@@ -3141,7 +3519,7 @@ static struct inode *nbdriver_proc_root_inode;
 static struct path nbdriver_proc_root_path;
 static struct dentry *(*nbdriver_proc_orig_lookup)(struct inode *, struct dentry *, unsigned int);
 static int (*nbdriver_proc_orig_readdir)(struct file *, struct dir_context *);
-DEFINE_STATIC_SRCU(nbdriver_proc_srcu);
+static struct srcu_struct *nbdriver_proc_srcu;
 static DEFINE_MUTEX(nbdriver_proc_lock);
 static bool nbdriver_proc_hooked;
 
@@ -3202,14 +3580,14 @@ static struct dentry *nbdriver_proc_lookup(struct inode *dir,
     struct dentry *dentry, unsigned int flags)
 {
     struct dentry *ret;
-    int idx = srcu_read_lock(&nbdriver_proc_srcu);
+    int idx = __srcu_read_lock(nbdriver_proc_srcu);
     if (nbdriver_proc_name_hidden(dentry->d_name.name, dentry->d_name.len))
         ret = ERR_PTR(-ENOENT);
     else if (nbdriver_proc_orig_lookup)
         ret = nbdriver_proc_orig_lookup(dir, dentry, flags);
     else
         ret = ERR_PTR(-ENOENT);
-    srcu_read_unlock(&nbdriver_proc_srcu, idx);
+    __srcu_read_unlock(nbdriver_proc_srcu, idx);
     return ret;
 }
 
@@ -3220,11 +3598,11 @@ static int nbdriver_proc_readdir(struct file *file, struct dir_context *context)
         .original = context,
     };
     int ret;
-    int idx = srcu_read_lock(&nbdriver_proc_srcu);
+    int idx = __srcu_read_lock(nbdriver_proc_srcu);
     ret = nbdriver_proc_orig_readdir ?
         nbdriver_proc_orig_readdir(file, &filter.context) : -ENOENT;
     context->pos = filter.context.pos;
-    srcu_read_unlock(&nbdriver_proc_srcu, idx);
+    __srcu_read_unlock(nbdriver_proc_srcu, idx);
     return ret;
 }
 
@@ -3285,6 +3663,14 @@ static int nbdriver_proc_visibility_init(void)
         mutex_unlock(&nbdriver_proc_lock);
         return -ENOENT;
     }
+    ret = nbdriver_srcu_init(&nbdriver_proc_srcu);
+    if (ret) {
+        nbd_warn("stage=proc_init status=unavailable dependency=srcu_layout error=%d\n", ret);
+        nbdriver_proc_root_inode = NULL;
+        nbdriver_proc_path_release(&proc_path);
+        mutex_unlock(&nbdriver_proc_lock);
+        return ret;
+    }
     inode_lock(nbdriver_proc_root_inode);
     nbdriver_proc_orig_iop = nbdriver_proc_root_inode->i_op;
     nbdriver_proc_orig_fop = nbdriver_proc_root_inode->i_fop;
@@ -3333,7 +3719,7 @@ static void nbdriver_proc_visibility_exit(void)
     WRITE_ONCE(nbdriver_proc_root_inode->i_op, nbdriver_proc_orig_iop);
     WRITE_ONCE(nbdriver_proc_root_inode->i_fop, nbdriver_proc_orig_fop);
     inode_unlock(nbdriver_proc_root_inode);
-    synchronize_srcu(&nbdriver_proc_srcu);
+    synchronize_srcu(nbdriver_proc_srcu);
     if (nbdriver_proc_revalidate_hooked) {
         unregister_kretprobe(&nbdriver_proc_revalidate_probe);
         nbdriver_proc_revalidate_hooked = false;
@@ -3343,6 +3729,9 @@ static void nbdriver_proc_visibility_exit(void)
     nbdriver_proc_orig_fop = NULL;
     nbdriver_proc_orig_lookup = NULL;
     nbdriver_proc_orig_readdir = NULL;
+    cleanup_srcu_struct(nbdriver_proc_srcu);
+    kfree(nbdriver_proc_srcu);
+    nbdriver_proc_srcu = NULL;
     nbdriver_proc_path_release(&nbdriver_proc_root_path);
     memset(&nbdriver_proc_root_path, 0, sizeof(nbdriver_proc_root_path));
     nbdriver_proc_hooked = false;
@@ -3410,8 +3799,7 @@ static bool nbdriver_pid_table_hidden(pid_t number)
  * then emits no text for this record. */
 static int NBDRIVER_NO_CFI nbdriver_pid_table_skip(struct pt_regs *regs, long result)
 {
-    regs_set_return_value(regs, (unsigned long)result);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)result);
     atomic64_inc(&nbdriver_pid_table_hits);
     return 1;
 }
@@ -3580,8 +3968,7 @@ static int NBDRIVER_NO_CFI nbdriver_modules_show_pre(struct kprobe *probe, struc
     if (strcmp(mod->name, nbdriver_module_trace_name()) != 0)
         return 0;
     /* 1 makes seq_read_iter skip this record without printing it. */
-    regs_set_return_value(regs, 1);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, 1);
     atomic64_inc(&nbdriver_module_trace_hits);
     return 1;
 }
@@ -3684,8 +4071,7 @@ static int NBDRIVER_NO_CFI nbdriver_kallsyms_show_pre(struct kprobe *probe, stru
     if (strncmp(module_name, nbdriver_module_trace_name(), NBDRIVER_KSYM_MODULE_NAME_LEN) != 0)
         return 0;
     /* Skip this symbol row; core kernel symbols are unaffected. */
-    regs_set_return_value(regs, 1);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, 1);
     atomic64_inc(&nbdriver_kallsyms_hits);
     return 1;
 }
@@ -3968,8 +4354,7 @@ static int NBDRIVER_NO_CFI nbdriver_pidfd_open_pre(struct kprobe *probe, struct 
     if (!nbdriver_pidfd_hidden(nbdriver_syscall_arg0(regs)))
         return 0;
     /* ESRCH is exactly what a missing pid produces. */
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -3986,8 +4371,7 @@ static int NBDRIVER_NO_CFI nbdriver_kill_pre(struct kprobe *probe, struct pt_reg
         pr_info("nbpf: kill pid=%ld hidden=%d\n", pid, hit);
     if (!hit)
         return 0;
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4010,8 +4394,7 @@ static int NBDRIVER_NO_CFI nbdriver_tgkill_pre(struct kprobe *probe, struct pt_r
     a1 = (long)inner->regs[1];
     if (!nbdriver_pidfd_hidden(a0) && !nbdriver_pidfd_hidden(a1))
         return 0;
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4029,8 +4412,7 @@ static int NBDRIVER_NO_CFI nbdriver_sched_getattr_pre(struct kprobe *probe, stru
     pid = nbdriver_syscall_arg0(regs);
     if (pid <= 0 || !nbdriver_pidfd_hidden(pid))
         return 0;
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4065,8 +4447,7 @@ static int NBDRIVER_NO_CFI nbdriver_clock_gettime_pre(struct kprobe *probe, stru
     pid = (long)(~((s32)((s64)clockid >> 3)));
     if (pid <= 1 || !nbdriver_pidfd_hidden(pid))
         return 0;
-    regs_set_return_value(regs, (unsigned long)-EINVAL);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-EINVAL);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4248,8 +4629,7 @@ static int NBDRIVER_NO_CFI nbdriver_printk_store_pre(struct kprobe *probe, struc
         return 0;
     if (strncmp(fmt, NBDRIVER_PRINTK_MARKER, NBDRIVER_PRINTK_MARKER_LEN) != 0)
         return 0;
-    regs_set_return_value(regs, 0);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, 0);
     atomic64_inc(&nbdriver_printk_hits);
     return 1;
 }
