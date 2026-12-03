@@ -463,7 +463,7 @@ static struct input_dev *nbdriver_touch_find_device(void)
 	/* Keep the GPL-exported call and the kernel's typed CFI callback check. */
 	class_for_each_device(input_cls, NULL, &discovery,
 		nbdriver_touch_match_device);
-	if (discovery.result)
+	if (discovery.result && discovery.result->absinfo)
 		nbd_info("stage=touch_select device=%s raw_x=%d..%d raw_y=%d..%d\n",
 			discovery.result->name ? discovery.result->name : "unnamed",
 			discovery.result->absinfo[ABS_MT_POSITION_X].minimum,
