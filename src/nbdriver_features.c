@@ -34,6 +34,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <asm/memory.h>
+#include <asm/ptrace.h>
 #include "nbdriver_abi.h"
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
@@ -43,6 +44,20 @@
 #include "nbdriver_metadata_helpers.h"
 #include "nbdriver_query.h"
 #include "nbdriver_read.h"
+
+/* A kprobe pre-handler that skips a function must emulate RET, including
+ * clearing the saved branch type. An indirect call can enter the probe with
+ * PSTATE.BTYPE=C; resuming at LR with that state makes BTI check the ordinary
+ * instruction after the call as a landing pad and panic the kernel. Do not
+ * disable BTI/CFI globally or change the incoming state on non-skipped paths.
+ */
+static void nbdriver_kprobe_emulate_return(struct pt_regs *regs,
+                                         unsigned long value)
+{
+    regs_set_return_value(regs, value);
+    regs->pstate &= ~PSR_BTYPE_MASK;
+    instruction_pointer_set(regs, procedure_link_pointer(regs));
+}
 
 static struct file *(*metadata_fget)(struct task_struct *, unsigned int);
 static __typeof__(&vfs_getattr) metadata_getattr;
@@ -2378,8 +2393,7 @@ static struct kretprobe gpu_visibility_iter_probe = {
 
 static int gpu_visibility_return_enoent(struct pt_regs *regs)
 {
-    regs->regs[0] = (unsigned long)-ENOENT;
-    regs->pc = regs->regs[30];
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ENOENT);
     atomic64_inc(&gpu_visibility_access_hits);
     return 1;
 }
@@ -2794,8 +2808,7 @@ static bool nbdriver_devpts_match_inode(const struct inode *inode)
 
 static int NBDRIVER_NO_CFI nbdriver_devpts_return_enoent(struct pt_regs *regs)
 {
-	regs_set_return_value(regs, (unsigned long)-ENOENT);
-	instruction_pointer_set(regs, procedure_link_pointer(regs));
+	nbdriver_kprobe_emulate_return(regs, (unsigned long)-ENOENT);
 	return 1;
 }
 
@@ -3462,8 +3475,7 @@ static bool nbdriver_pid_table_hidden(pid_t number)
  * then emits no text for this record. */
 static int NBDRIVER_NO_CFI nbdriver_pid_table_skip(struct pt_regs *regs, long result)
 {
-    regs_set_return_value(regs, (unsigned long)result);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)result);
     atomic64_inc(&nbdriver_pid_table_hits);
     return 1;
 }
@@ -3632,8 +3644,7 @@ static int NBDRIVER_NO_CFI nbdriver_modules_show_pre(struct kprobe *probe, struc
     if (strcmp(mod->name, nbdriver_module_trace_name()) != 0)
         return 0;
     /* 1 makes seq_read_iter skip this record without printing it. */
-    regs_set_return_value(regs, 1);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, 1);
     atomic64_inc(&nbdriver_module_trace_hits);
     return 1;
 }
@@ -3736,8 +3747,7 @@ static int NBDRIVER_NO_CFI nbdriver_kallsyms_show_pre(struct kprobe *probe, stru
     if (strncmp(module_name, nbdriver_module_trace_name(), NBDRIVER_KSYM_MODULE_NAME_LEN) != 0)
         return 0;
     /* Skip this symbol row; core kernel symbols are unaffected. */
-    regs_set_return_value(regs, 1);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, 1);
     atomic64_inc(&nbdriver_kallsyms_hits);
     return 1;
 }
@@ -4020,8 +4030,7 @@ static int NBDRIVER_NO_CFI nbdriver_pidfd_open_pre(struct kprobe *probe, struct 
     if (!nbdriver_pidfd_hidden(nbdriver_syscall_arg0(regs)))
         return 0;
     /* ESRCH is exactly what a missing pid produces. */
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4038,8 +4047,7 @@ static int NBDRIVER_NO_CFI nbdriver_kill_pre(struct kprobe *probe, struct pt_reg
         pr_info("nbpf: kill pid=%ld hidden=%d\n", pid, hit);
     if (!hit)
         return 0;
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4062,8 +4070,7 @@ static int NBDRIVER_NO_CFI nbdriver_tgkill_pre(struct kprobe *probe, struct pt_r
     a1 = (long)inner->regs[1];
     if (!nbdriver_pidfd_hidden(a0) && !nbdriver_pidfd_hidden(a1))
         return 0;
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4081,8 +4088,7 @@ static int NBDRIVER_NO_CFI nbdriver_sched_getattr_pre(struct kprobe *probe, stru
     pid = nbdriver_syscall_arg0(regs);
     if (pid <= 0 || !nbdriver_pidfd_hidden(pid))
         return 0;
-    regs_set_return_value(regs, (unsigned long)-ESRCH);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4117,8 +4123,7 @@ static int NBDRIVER_NO_CFI nbdriver_clock_gettime_pre(struct kprobe *probe, stru
     pid = (long)(~((s32)((s64)clockid >> 3)));
     if (pid <= 1 || !nbdriver_pidfd_hidden(pid))
         return 0;
-    regs_set_return_value(regs, (unsigned long)-EINVAL);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, (unsigned long)-EINVAL);
     nbdriver_pidfd_note_hit();
     return 1;
 }
@@ -4300,8 +4305,7 @@ static int NBDRIVER_NO_CFI nbdriver_printk_store_pre(struct kprobe *probe, struc
         return 0;
     if (strncmp(fmt, NBDRIVER_PRINTK_MARKER, NBDRIVER_PRINTK_MARKER_LEN) != 0)
         return 0;
-    regs_set_return_value(regs, 0);
-    instruction_pointer_set(regs, procedure_link_pointer(regs));
+    nbdriver_kprobe_emulate_return(regs, 0);
     atomic64_inc(&nbdriver_printk_hits);
     return 1;
 }
