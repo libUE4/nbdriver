@@ -665,6 +665,12 @@ status:
     hwb_status(&request, point);
     if (!error && request.error) error = request.error;
     request.error = error;
+    if (request.operation == NBDRIVER_HWBP_ADD || error ||
+        (request.operation == NBDRIVER_HWBP_INFO && request.handle))
+        pr_info_ratelimited("nbdriver: stage=hwbp_diagnostic caller=%d operation=%u target=%d handle=%llu address=%llx flags=%x hits=%llu applied=%llu error=%d\n",
+            task_tgid_vnr(current), request.operation, request.pid,
+            (unsigned long long)request.handle, (unsigned long long)request.address, request.flags,
+            (unsigned long long)request.hits, (unsigned long long)request.dropped, error);
     if (request.operation != NBDRIVER_HWBP_INFO && request.operation != NBDRIVER_HWBP_READ && request.operation != NBDRIVER_HWBP_FAST_READ)
         nbd_info("stage=hwbp operation=%u status=%s error=%d type=%u hits=%llu\n",
             request.operation, error ? "failed" : "ok", error, request.type,
