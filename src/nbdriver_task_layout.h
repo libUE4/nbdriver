@@ -12,6 +12,10 @@ int nbdriver_task_layout_init(void);
 /* Only returns saved SME state after BTF proved its actual member offset. */
 bool nbdriver_task_sme_state(u64 *svcr);
 int nbdriver_work_layout_init(void);
+/* Opaque native-sized SRCU; cleanup_srcu_struct() and kfree() after draining.
+ * No-BTF callers must leave the dependent optional backend unavailable. */
+struct srcu_struct;
+int nbdriver_srcu_init(struct srcu_struct **result);
 /* Callbacks must ignore their work argument: the no-BTF thread path passes NULL.
  * No native work, timer or waitqueue object is embedded in that path. */
 struct nbdriver_delayed_work {

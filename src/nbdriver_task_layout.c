@@ -8,6 +8,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/srcu.h>
 #include <linux/bit_spinlock.h>
 #include <linux/kthread.h>
 #include <linux/wait_bit.h>
@@ -228,6 +229,43 @@ int nbdriver_task_layout_init(void)
 #endif
 	nbd_info("stage=task_layout source=kernel_btf status=verified task_size=%u thread_offset=%lu compiled_offset=%lu\n",
 		task_type->size, offset, offsetof(struct task_struct, thread));
+	return 0;
+}
+
+/* Module SRCU notifiers run before nbdriver_init(), so a build-sized static
+ * SRCU object cannot be protected by our runtime layout checks. Keep it out of
+ * ___srcu_struct_ptrs and let native helpers initialize native-sized storage.
+ * Readers must use __srcu_read_lock/unlock, without inlined dep_map access. */
+int nbdriver_srcu_init(struct srcu_struct **result)
+{
+	const struct btf_type *type;
+	struct srcu_struct *srcu;
+	s32 id;
+	int ret;
+
+	if (!result || *result)
+		return -EINVAL;
+	/* Without BTF, do not guess the size of an object the kernel will write. */
+	if (!layout_btf)
+		return -EOPNOTSUPP;
+	id = find_type(layout_btf, "srcu_struct");
+	if (id <= 0)
+		return -ELIBBAD;
+	type = type_by_id(layout_btf, id);
+	if (!type || BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
+	    type->size < sizeof(void *) || type->size > 65536)
+		return -ELIBBAD;
+	srcu = kzalloc(type->size, GFP_KERNEL);
+	if (!srcu)
+		return -ENOMEM;
+	ret = init_srcu_struct(srcu);
+	if (ret) {
+		kfree(srcu);
+		return ret;
+	}
+	*result = srcu;
+	nbd_info("stage=srcu_layout status=ready source=kernel_btf native_size=%u compiled_size=%zu\n",
+		 type->size, sizeof(struct srcu_struct));
 	return 0;
 }
 
