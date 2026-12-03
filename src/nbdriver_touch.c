@@ -13,6 +13,7 @@
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
@@ -434,10 +435,18 @@ static int nbdriver_touch_match_device(struct device *device, void *data)
 	if (!dev->mt || dev->mt->num_slots < 2 ||
 	    dev->mt->num_slots > NBDRIVER_TOUCH_SLOTS)
 		return 0;
+	/* Xiaomi dual-screen phones enumerate the rear panel (_1) before the
+	 * primary panel (_0). Retain the first valid device as a fallback, but
+	 * keep walking until the vendor's primary panel is found. */
+	if (discovery->result &&
+	    (!dev->name || strcmp(dev->name, "Xiaomi_Touch_Input_0")))
+		return 0;
 	/* class_for_each_device drops its iterator reference before returning. */
 	get_device(&dev->dev);
+	if (discovery->result)
+		put_device(&discovery->result->dev);
 	discovery->result = dev;
-	return 1;
+	return dev->name && !strcmp(dev->name, "Xiaomi_Touch_Input_0");
 }
 
 static struct input_dev *nbdriver_touch_find_device(void)
@@ -454,6 +463,13 @@ static struct input_dev *nbdriver_touch_find_device(void)
 	/* Keep the GPL-exported call and the kernel's typed CFI callback check. */
 	class_for_each_device(input_cls, NULL, &discovery,
 		nbdriver_touch_match_device);
+	if (discovery.result)
+		nbd_info("stage=touch_select device=%s raw_x=%d..%d raw_y=%d..%d\n",
+			discovery.result->name ? discovery.result->name : "unnamed",
+			discovery.result->absinfo[ABS_MT_POSITION_X].minimum,
+			discovery.result->absinfo[ABS_MT_POSITION_X].maximum,
+			discovery.result->absinfo[ABS_MT_POSITION_Y].minimum,
+			discovery.result->absinfo[ABS_MT_POSITION_Y].maximum);
 	return discovery.result;
 }
 
