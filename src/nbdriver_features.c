@@ -3516,6 +3516,22 @@ nbdriver_proc_path_release(const struct path *path)
 {
     nbdriver_proc_path_put(path);
 }
+
+static unsigned long nbdriver_proc_lookup_symbol(const char *name)
+{
+    char cfi_name[KSYM_NAME_LEN];
+    unsigned long address;
+    ssize_t length;
+
+    address = nbdriver_ksym_lookup_optional(name);
+    if (address)
+        return address;
+    length = strscpy(cfi_name, name, sizeof(cfi_name));
+    if (length <= 0 || (size_t)length + sizeof(".cfi_jt") > sizeof(cfi_name))
+        return 0;
+    strscpy(cfi_name + length, ".cfi_jt", sizeof(cfi_name) - length);
+    return nbdriver_ksym_lookup_optional(cfi_name);
+}
 /* This follows NBG-driver's proc strategy: replace only proc_root's lookup
  * and iterate_shared operations, then invalidate cached PID dentries through
  * pid_revalidate. The hide table itself is the global KGSL identity table. */
@@ -3531,6 +3547,29 @@ static int (*nbdriver_proc_orig_readdir)(struct file *, struct dir_context *);
 static struct srcu_struct *nbdriver_proc_srcu;
 static DEFINE_MUTEX(nbdriver_proc_lock);
 static bool nbdriver_proc_hooked;
+
+/* Do not infer srcu_struct's private size from BTF. The module is built
+ * against the target KMI headers, and the public initializer allocates the
+ * per-CPU portions itself. This keeps PROC visibility available on vendor
+ * kernels that intentionally omit vmlinux BTF. */
+static int nbdriver_proc_srcu_init(void)
+{
+    struct srcu_struct *srcu;
+    int ret;
+
+    if (nbdriver_proc_srcu)
+        return 0;
+    srcu = kzalloc(sizeof(*srcu), GFP_KERNEL);
+    if (!srcu)
+        return -ENOMEM;
+    ret = init_srcu_struct(srcu);
+    if (ret) {
+        kfree(srcu);
+        return ret;
+    }
+    nbdriver_proc_srcu = srcu;
+    return 0;
+}
 
 static bool nbdriver_proc_root_dentry(const struct dentry *dentry)
 {
@@ -3651,9 +3690,9 @@ static int nbdriver_proc_visibility_init(void)
         return 0;
     }
     nbdriver_proc_kern_path = (__typeof__(nbdriver_proc_kern_path))
-        nbdriver_ksym_lookup_optional("kern_path");
+        nbdriver_proc_lookup_symbol("kern_path");
     nbdriver_proc_path_put = (__typeof__(nbdriver_proc_path_put))
-        nbdriver_ksym_lookup_optional("path_put");
+        nbdriver_proc_lookup_symbol("path_put");
     if (!nbdriver_proc_kern_path || !nbdriver_proc_path_put) {
         nbd_warn("stage=proc_init status=unavailable kern_path=%u path_put=%u error=%d\n",
                  !!nbdriver_proc_kern_path, !!nbdriver_proc_path_put, -EOPNOTSUPP);
@@ -3662,19 +3701,21 @@ static int nbdriver_proc_visibility_init(void)
     }
     ret = nbdriver_proc_path_lookup("/proc", LOOKUP_DIRECTORY, &proc_path);
     if (ret) {
+        nbd_warn("stage=proc_init status=unavailable stage=path_lookup error=%d\n", ret);
         mutex_unlock(&nbdriver_proc_lock);
         return ret;
     }
     nbdriver_proc_root_inode = d_inode(proc_path.dentry);
     if (!nbdriver_proc_root_inode || !nbdriver_proc_root_inode->i_op ||
         !nbdriver_proc_root_inode->i_fop) {
+        nbd_warn("stage=proc_init status=unavailable stage=root_inode error=%d\n", -ENOENT);
         nbdriver_proc_path_release(&proc_path);
         mutex_unlock(&nbdriver_proc_lock);
         return -ENOENT;
     }
-    ret = nbdriver_srcu_init(&nbdriver_proc_srcu);
+    ret = nbdriver_proc_srcu_init();
     if (ret) {
-        nbd_warn("stage=proc_init status=unavailable dependency=srcu_layout error=%d\n", ret);
+        nbd_warn("stage=proc_init status=unavailable dependency=srcu_init error=%d\n", ret);
         nbdriver_proc_root_inode = NULL;
         nbdriver_proc_path_release(&proc_path);
         mutex_unlock(&nbdriver_proc_lock);
