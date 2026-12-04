@@ -2852,8 +2852,11 @@ void nbdriver_kgsl_visibility_exit(void)
 }
 u32 nbdriver_kgsl_visibility_features(void)
 {
-    return READ_ONCE(gpu_visibility_active) && READ_ONCE(gpu_shadow_view_active) &&
-        READ_ONCE(gpu_slots_active) ? NBDRIVER_FEATURE_GPU_VISIBILITY : 0;
+    /* Keep the original contract: directory/open/getattr filtering is the
+     * core KGSL visibility layer.  The shadow memstore and context-slot
+     * probes are optional enhancements and must not make a working hide path
+     * disappear when a vendor kernel rejects one of them. */
+    return READ_ONCE(gpu_visibility_active) ? NBDRIVER_FEATURE_GPU_VISIBILITY : 0;
 }
 long nbdriver_kgsl_visibility_ioctl(unsigned long argument)
 {
@@ -2879,9 +2882,14 @@ long nbdriver_kgsl_visibility_ioctl(unsigned long argument)
         req.expected_start_ns = READ_ONCE(task->start_boottime);
         identity = get_pid(task_tgid(task));
     }
+    /* The proc filter and the KGSL shadow view are independent layers.  Older
+     * NBG-driver releases allowed hide_process() on non-Qualcomm devices and
+     * only skipped the optional KGSL node removal.  Preserve that contract:
+     * a proc hook is sufficient to register a target, and the KGSL directory
+     * filter remains usable even when its optional shadow/slot helpers fail. */
     if (req.operation == NBDRIVER_GPU_VISIBILITY_HIDE &&
-        (!READ_ONCE(gpu_visibility_active) || !READ_ONCE(gpu_shadow_view_active) ||
-         !READ_ONCE(gpu_slots_active))) {
+        !nbdriver_proc_visibility_features() &&
+        !READ_ONCE(gpu_visibility_active)) {
         ret = gpu_visibility_error ? gpu_visibility_error : -EOPNOTSUPP;
         goto reply;
     }
@@ -2920,7 +2928,8 @@ reply:
     put_pid(drop);
     if (task)
         nbdriver_query_put_process(task);
-    req.active = READ_ONCE(gpu_visibility_active);
+    req.active = READ_ONCE(gpu_visibility_active) ||
+        nbdriver_proc_visibility_features();
     req.target_count = READ_ONCE(gpu_visibility_count);
     req.directory_hits = atomic64_read(&gpu_visibility_directory_hits);
     req.access_hits = atomic64_read(&gpu_visibility_access_hits);
