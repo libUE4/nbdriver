@@ -155,6 +155,7 @@ int nbdriver_task_layout_init(void)
 	const struct btf_type *task_type, *thread_type;
 	unsigned long offset = 0;
 	s32 task_id, thread_id;
+	const char *fallback_reason = NULL;
 	int ret;
 #define TASK_FIELD(name) { #name, offsetof(struct task_struct, name) }
 	const struct layout_field task_fields[] = {
@@ -177,19 +178,21 @@ int nbdriver_task_layout_init(void)
 
 	slot = (const struct btf **)nbdriver_ksym_lookup_optional("btf_vmlinux");
 	if (!slot) {
-		nbd_info("stage=task_layout source=build_headers btf=unavailable\n");
-		return 0;
+		fallback_reason = "btf_symbol_unavailable";
+		goto fallback_no_btf;
 	}
 	btf = READ_ONCE(*slot);
 	if (IS_ERR_OR_NULL(btf)) {
-		nbd_info("stage=task_layout source=build_headers btf=disabled\n");
-		return 0;
+		fallback_reason = "btf_object_unavailable";
+		goto fallback_no_btf;
 	}
 	layout_find = (void *)nbdriver_ksym_lookup_optional("btf_find_by_name_kind");
 	layout_type = (void *)nbdriver_ksym_lookup_optional("btf_type_by_id");
 	layout_name = (void *)nbdriver_ksym_lookup_optional("btf_name_by_offset");
-	if (!layout_find || !layout_type || !layout_name)
-		return -EOPNOTSUPP;
+	if (!layout_find || !layout_type || !layout_name) {
+		fallback_reason = "btf_api_unavailable";
+		goto fallback_no_btf;
+	}
 	task_id = find_type(btf, "task_struct");
 	thread_id = find_type(btf, "thread_struct");
 	if (task_id <= 0 || thread_id <= 0)
@@ -228,6 +231,23 @@ int nbdriver_task_layout_init(void)
 #endif
 	nbd_info("stage=task_layout source=kernel_btf status=verified task_size=%u thread_offset=%lu compiled_offset=%lu\n",
 		task_type->size, offset, offsetof(struct task_struct, thread));
+	return 0;
+
+fallback_no_btf:
+	/* A missing BTF capability is the only normal fallback.  A present but
+	 * inconsistent BTF object returns above and remains a hard failure: using
+	 * build-time offsets for that kernel would turn a compatibility issue into
+	 * memory corruption. */
+	layout_btf = NULL;
+	layout_find = NULL;
+	layout_type = NULL;
+	layout_name = NULL;
+	nbdriver_task_thread_offset = offsetof(struct task_struct, thread);
+	nbdriver_signal_exec_update_offset = offsetof(struct signal_struct, exec_update_lock);
+#ifdef CONFIG_ARM64_SME
+	sme_svcr_verified = false;
+#endif
+	nbd_warn("stage=task_layout normal=failed reason=%s fallback=no_btf\n", fallback_reason);
 	return 0;
 }
 
