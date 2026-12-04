@@ -9,6 +9,9 @@
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/srcu.h>
+#include <linux/bit_spinlock.h>
+#include <linux/kthread.h>
+#include <linux/wait_bit.h>
 #include "nbdriver_cfi.h"
 #include "nbdriver_ksym.h"
 #include "nbdriver_log.h"
@@ -26,11 +29,13 @@ static bool sme_svcr_verified;
 bool nbdriver_task_sme_state(u64 *svcr)
 {
 #ifdef CONFIG_ARM64_SME
-    if (!sme_svcr_verified || !svcr) return false;
-    *svcr = READ_ONCE(*(u64 *)((char *)nbdriver_task_thread(current) + sme_svcr_offset));
-    return true;
+	if (!sme_svcr_verified || !svcr)
+		return false;
+	*svcr = READ_ONCE(*(u64 *)((char *)nbdriver_task_thread(current) +
+		sme_svcr_offset));
+	return true;
 #else
-    return false;
+	return false;
 #endif
 }
 
@@ -38,6 +43,16 @@ struct btf;
 static const struct btf *layout_btf;
 static unsigned int delayed_work_size;
 static unsigned long delayed_timer_offset;
+static bool thread_work_backend;
+static typeof(&kthread_create_on_node) work_kthread_create;
+static typeof(&kthread_stop) work_kthread_stop;
+static typeof(&kthread_should_stop) work_kthread_should_stop;
+static typeof(&wake_up_process) work_wake_up_process;
+static typeof(&out_of_line_wait_on_bit_timeout) work_wait_on_bit_timeout;
+static typeof(&bit_wait_timeout) work_bit_wait_timeout;
+static typeof(&wake_up_bit) work_wake_up_bit;
+#define NBD_WORK_WAIT 0
+#define NBD_WORK_LOCK 1
 static s32 (*layout_find)(const struct btf *, const char *, u8);
 static const struct btf_type *(*layout_type)(const struct btf *, u32);
 static const char *(*layout_name)(const struct btf *, u32);
@@ -107,8 +122,7 @@ static int verify_fields(const struct btf *btf, const struct btf_type *type,
 	return 0;
 }
 
-/* signal_struct embeds objects that vendors may enlarge before the exec lock.
- * Pass its native offset to native rwsem functions; never copy the lock. */
+/* signal_struct may have vendor fields before exec_update_lock. */
 static int signal_layout_init(const struct btf *btf)
 {
 	const struct btf_type *signal, *lock;
@@ -122,11 +136,11 @@ static int signal_layout_init(const struct btf *btf)
 	signal = type_by_id(btf, signal_id);
 	lock = type_by_id(btf, lock_id);
 	if (!signal || !lock || BTF_INFO_KIND(lock->info) != BTF_KIND_STRUCT ||
-	    !lock->size || lock->size > 65536)
+		!lock->size || lock->size > 65536)
 		return -ELIBBAD;
 	ret = member_offset(btf, signal, "exec_update_lock", &offset);
 	if (ret || (offset & (__alignof__(struct rw_semaphore) - 1)) ||
-	    lock->size > signal->size - offset)
+		lock->size > signal->size - offset)
 		return -ELIBBAD;
 	nbdriver_signal_exec_update_offset = offset;
 	nbd_info("stage=signal_layout source=kernel_btf status=verified exec_update_offset=%lu compiled_offset=%lu signal_size=%u lock_size=%u\n",
@@ -161,29 +175,21 @@ int nbdriver_task_layout_init(void)
 	};
 #undef THREAD_FIELD
 
-	/* Missing BTF is not evidence that build-time offsets match the running
-	 * vendor kernel. Refuse initialization before publishing any interface. */
 	slot = (const struct btf **)nbdriver_ksym_lookup_optional("btf_vmlinux");
 	if (!slot) {
-		nbd_err("stage=task_layout status=unsupported reason=btf_symbol_unavailable symbol=btf_vmlinux error=%d\n",
-			-EOPNOTSUPP);
-		nbd_err("stage=module_init status=refused reason=unverified_kernel_layout\n");
-		return -EOPNOTSUPP;
+		nbd_info("stage=task_layout source=build_headers btf=unavailable\n");
+		return 0;
 	}
 	btf = READ_ONCE(*slot);
 	if (IS_ERR_OR_NULL(btf)) {
-		nbd_err("stage=task_layout status=unsupported reason=btf_object_unavailable symbol=btf_vmlinux error=%d\n",
-			-EOPNOTSUPP);
-		return -EOPNOTSUPP;
+		nbd_info("stage=task_layout source=build_headers btf=disabled\n");
+		return 0;
 	}
 	layout_find = (void *)nbdriver_ksym_lookup_optional("btf_find_by_name_kind");
 	layout_type = (void *)nbdriver_ksym_lookup_optional("btf_type_by_id");
 	layout_name = (void *)nbdriver_ksym_lookup_optional("btf_name_by_offset");
-	if (!layout_find || !layout_type || !layout_name) {
-		nbd_err("stage=task_layout status=unsupported reason=btf_api_unavailable find=%u type=%u name=%u error=%d\n",
-			!!layout_find, !!layout_type, !!layout_name, -EOPNOTSUPP);
+	if (!layout_find || !layout_type || !layout_name)
 		return -EOPNOTSUPP;
-	}
 	task_id = find_type(btf, "task_struct");
 	thread_id = find_type(btf, "thread_struct");
 	if (task_id <= 0 || thread_id <= 0)
@@ -208,57 +214,119 @@ int nbdriver_task_layout_init(void)
 	nbdriver_task_thread_offset = offset;
 	layout_btf = btf;
 #ifdef CONFIG_ARM64_SME
-    {
-        unsigned long svcr_offset;
-        if (!member_offset(btf, thread_type, "svcr", &svcr_offset) &&
-            !(svcr_offset & (sizeof(u64) - 1)) &&
-            svcr_offset <= thread_type->size &&
-            sizeof(u64) <= thread_type->size - svcr_offset) {
-            sme_svcr_offset = svcr_offset;
-            sme_svcr_verified = true;
-            nbd_info("stage=sme_layout status=verified svcr_offset=%lu\n", svcr_offset);
-        }
-    }
+	{
+		unsigned long svcr_offset;
+		if (!member_offset(btf, thread_type, "svcr", &svcr_offset) &&
+			!(svcr_offset & (sizeof(u64) - 1)) &&
+			svcr_offset <= thread_type->size &&
+			sizeof(u64) <= thread_type->size - svcr_offset) {
+			sme_svcr_offset = svcr_offset;
+			sme_svcr_verified = true;
+			nbd_info("stage=sme_layout status=verified svcr_offset=%lu\n", svcr_offset);
+		}
+	}
 #endif
 	nbd_info("stage=task_layout source=kernel_btf status=verified task_size=%u thread_offset=%lu compiled_offset=%lu\n",
 		task_type->size, offset, offsetof(struct task_struct, thread));
 	return 0;
 }
 
-/* Module SRCU notifiers run before nbdriver_init(), so a build-sized static
- * SRCU object cannot be protected by our runtime layout checks. Keep it out of
- * ___srcu_struct_ptrs and let native helpers initialize native-sized storage.
- * Readers must use __srcu_read_lock/unlock, without inlined dep_map access. */
-int nbdriver_srcu_init(struct srcu_struct **result)
-{
-	const struct btf_type *type;
-	struct srcu_struct *srcu;
-	s32 id;
-	int ret;
+static int work_thread(void *argument);
 
-	if (!result || *result)
-		return -EINVAL;
-	/* Without BTF, do not guess the size of an object the kernel will write. */
-	if (!layout_btf)
-		return -EOPNOTSUPP;
-	id = find_type(layout_btf, "srcu_struct");
-	if (id <= 0)
-		return -ELIBBAD;
-	type = type_by_id(layout_btf, id);
-	if (!type || BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
-	    type->size < sizeof(void *) || type->size > 65536)
-		return -ELIBBAD;
-	srcu = kzalloc(type->size, GFP_KERNEL);
-	if (!srcu)
-		return -ENOMEM;
-	ret = init_srcu_struct(srcu);
-	if (ret) {
-		kfree(srcu);
-		return ret;
+static noinline struct task_struct *NBDRIVER_NO_CFI
+work_create_thread(struct nbdriver_delayed_work *work)
+{
+	return work_kthread_create(work_thread, work, NUMA_NO_NODE, "nbdriver_work");
+}
+
+static noinline int NBDRIVER_NO_CFI work_stop_thread(struct task_struct *thread)
+{
+	return work_kthread_stop(thread);
+}
+
+static noinline bool NBDRIVER_NO_CFI work_should_stop(void)
+{
+	return work_kthread_should_stop();
+}
+
+static noinline void NBDRIVER_NO_CFI work_wake_thread(struct task_struct *thread)
+{
+	work_wake_up_process(thread);
+}
+
+static noinline int NBDRIVER_NO_CFI
+work_wait_timeout(struct wait_bit_key *key, int mode)
+{
+	return work_bit_wait_timeout(key, mode);
+}
+
+/* The kernel prepares the task state before this callback. A concurrent stop
+ * either passes this check or wakes that prepared state; it cannot be lost. */
+static int work_wait_action(struct wait_bit_key *key, int mode)
+{
+	return work_should_stop() ? -EINTR : work_wait_timeout(key, mode);
+}
+
+static noinline void NBDRIVER_NO_CFI
+work_wait_bit(struct nbdriver_delayed_work *work, unsigned long timeout)
+{
+	work_wait_on_bit_timeout(&work->state, NBD_WORK_WAIT,
+		work_wait_action, TASK_UNINTERRUPTIBLE, timeout);
+}
+
+static noinline void NBDRIVER_NO_CFI
+work_wake_bit(struct nbdriver_delayed_work *work)
+{
+	/* wake_up_bit uses waitqueue_active and requires a full barrier. */
+	smp_mb();
+	work_wake_up_bit(&work->state, NBD_WORK_WAIT);
+}
+
+static int work_thread(void *argument)
+{
+	struct nbdriver_delayed_work *work = argument;
+	unsigned long timeout, now;
+
+	while (!work_should_stop()) {
+		bit_spin_lock(NBD_WORK_LOCK, &work->state);
+		now = jiffies;
+		if (!work->stopping && work->pending &&
+		    time_after_eq(now, work->expires)) {
+			work->pending = false;
+			bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+			work->callback(NULL);
+			continue;
+		}
+		timeout = !work->stopping && work->pending ?
+			work->expires - now : MAX_JIFFY_OFFSET;
+		/* Set under the same private lock used by queue/stop. The native
+		 * wait-bit helper rechecks this bit after installing its waiter. */
+		set_bit(NBD_WORK_WAIT, &work->state);
+		bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+		work_wait_bit(work, timeout);
 	}
-	*result = srcu;
-	nbd_info("stage=srcu_layout status=ready source=kernel_btf native_size=%u compiled_size=%zu\n",
-		 type->size, sizeof(struct srcu_struct));
+	return 0;
+}
+
+static int work_thread_backend_init(void)
+{
+#define WORK_SYMBOL(field, name) do { \
+	field = (void *)nbdriver_ksym_lookup_optional(name); \
+	if (!field) { \
+		nbd_err("stage=work_layout backend=kernel_thread missing=%s\n", name); \
+		return -ENOENT; \
+	} \
+} while (0)
+	WORK_SYMBOL(work_kthread_create, "kthread_create_on_node");
+	WORK_SYMBOL(work_kthread_stop, "kthread_stop");
+	WORK_SYMBOL(work_kthread_should_stop, "kthread_should_stop");
+	WORK_SYMBOL(work_wake_up_process, "wake_up_process");
+	WORK_SYMBOL(work_wait_on_bit_timeout, "out_of_line_wait_on_bit_timeout");
+	WORK_SYMBOL(work_bit_wait_timeout, "bit_wait_timeout");
+	WORK_SYMBOL(work_wake_up_bit, "wake_up_bit");
+#undef WORK_SYMBOL
+	thread_work_backend = true;
+	nbd_info("stage=work_layout status=ready backend=kernel_thread reason=kernel_btf_unavailable native_objects=kernel_owned\n");
 	return 0;
 }
 
@@ -284,9 +352,10 @@ int nbdriver_work_layout_init(void)
 #endif
 	};
 #undef TIMER_FIELD
-	/* nbdriver_task_layout_init() rejects missing BTF before this point. */
+	/* Missing BTF selects an object-layout-independent backend. Actual BTF
+	 * mismatches still fail before touch/filter registration. */
 	if (!layout_btf)
-		return -EOPNOTSUPP;
+		return work_thread_backend_init();
 	work_id = find_type(layout_btf, "work_struct");
 	timer_id = find_type(layout_btf, "timer_list");
 	delayed_id = find_type(layout_btf, "delayed_work");
@@ -323,8 +392,21 @@ int nbdriver_delayed_work_init(struct nbdriver_delayed_work *work, work_func_t c
 {
 	void *storage;
 	struct timer_list *timer;
-	if (!work || !callback || work->native)
+	struct task_struct *thread;
+	if (!work || !callback || work->native || work->thread)
 		return -EINVAL;
+	work->state = 0;
+	work->pending = false;
+	work->stopping = false;
+	work->callback = callback;
+	if (thread_work_backend) {
+		thread = work_create_thread(work);
+		if (IS_ERR(thread))
+			return PTR_ERR(thread);
+		work->thread = thread;
+		work_wake_thread(thread);
+		return 0;
+	}
 	if (!delayed_work_size)
 		return -EINVAL;
 	storage = kzalloc(delayed_work_size, GFP_KERNEL);
@@ -341,14 +423,71 @@ int nbdriver_delayed_work_init(struct nbdriver_delayed_work *work, work_func_t c
 
 bool nbdriver_schedule_delayed_work(struct nbdriver_delayed_work *work, unsigned long delay)
 {
-	return work && work->native && schedule_delayed_work(work->native, delay);
+	bool queued = false, wake = false;
+	bit_spin_lock(NBD_WORK_LOCK, &work->state);
+	if (!work->stopping) {
+		if (work->native) {
+			queued = schedule_delayed_work(work->native, delay);
+		} else if (work->thread && !work->pending) {
+			work->expires = jiffies + min(delay, (unsigned long)MAX_JIFFY_OFFSET);
+			work->pending = true;
+			clear_bit(NBD_WORK_WAIT, &work->state);
+			queued = wake = true;
+		}
+	}
+	bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+	if (wake)
+		work_wake_bit(work);
+	return queued;
 }
 
 void nbdriver_delayed_work_destroy(struct nbdriver_delayed_work *work)
 {
-	if (!work || !work->native)
-		return;
-	cancel_delayed_work_sync(work->native);
-	kfree(work->native);
-	work->native = NULL;
+	bit_spin_lock(NBD_WORK_LOCK, &work->state);
+	work->stopping = true;
+	work->pending = false;
+	clear_bit(NBD_WORK_WAIT, &work->state);
+	bit_spin_unlock(NBD_WORK_LOCK, &work->state);
+	if (work->thread) {
+		work_wake_bit(work);
+		work_stop_thread(work->thread);
+		work->thread = NULL;
+	}
+	if (work->native) {
+		cancel_delayed_work_sync(work->native);
+		kfree(work->native);
+		work->native = NULL;
+	}
+}
+
+/* Keep SRCU storage runtime-sized when BTF is available. No-BTF leaves this
+ * optional backend disabled rather than guessing the kernel object size. */
+int nbdriver_srcu_init(struct srcu_struct **result)
+{
+	const struct btf_type *type;
+	struct srcu_struct *srcu;
+	s32 id;
+	int ret;
+
+	if (!result || *result || !layout_btf)
+		return -EOPNOTSUPP;
+	id = find_type(layout_btf, "srcu_struct");
+	if (id <= 0)
+		return -ELIBBAD;
+	type = type_by_id(layout_btf, id);
+	if (!type || BTF_INFO_KIND(type->info) != BTF_KIND_STRUCT ||
+		type->size < sizeof(void *) || type->size > 65536)
+		return -ELIBBAD;
+	srcu = kzalloc(type->size, GFP_KERNEL);
+	if (!srcu)
+		return -ENOMEM;
+	ret = init_srcu_struct(srcu);
+	if (ret) {
+		kfree(srcu);
+		return ret;
+	}
+	*result = srcu;
+	nbd_info("stage=srcu_layout status=ready source=kernel_btf native_size=%u compiled_size=%zu\n",
+		type->size, sizeof(struct srcu_struct));
+	return 0;
 }
