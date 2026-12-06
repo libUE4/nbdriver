@@ -244,6 +244,7 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 	case NBDRIVER_IOC_THREAD_SIGNAL:
 	case NBDRIVER_IOC_THREAD_ENV:
 	case NBDRIVER_IOC_THREAD_FP:
+	case NBDRIVER_IOC_WORKER_SNAPSHOT:
 		return nbdriver_query_ioctl(command, argument);
 	case NBDRIVER_IOC_READV:
 		return nbdriver_readv_ioctl(argument);
@@ -383,6 +384,8 @@ void nbdriver_comm_exit(void)
 #include <linux/mm.h>
 #include <linux/pid.h>
 #include <linux/ptrace.h>
+#include <linux/regset.h>
+#include <linux/elf.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
@@ -962,6 +965,8 @@ long nbdriver_readv_ioctl(unsigned long argument)
 #include <linux/path.h>
 #include <linux/pid.h>
 #include <linux/ptrace.h>
+#include <linux/regset.h>
+#include <linux/elf.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -986,9 +991,16 @@ static __typeof__(&ptrace_may_access) query_access;
 static int (*query_task_call)(struct task_struct *,
 			      int (*)(struct task_struct *, void *), void *);
 static __typeof__(&__lock_task_sighand) query_lock_sighand;
+static typeof(&task_user_regset_view) query_regset_view;
+static user_regset_get2_fn *query_gpr_get, *query_gpr_jump;
 
 int nbdriver_query_init(void)
 {
+    query_regset_view = (void *)nbdriver_ksym_lookup_optional("task_user_regset_view");
+    query_gpr_get = (void *)nbdriver_ksym_lookup_optional("gpr_get");
+    query_gpr_jump = (void *)nbdriver_ksym_lookup_optional("gpr_get.cfi_jt");
+    nbd_info("stage=worker_snapshot backend=native_gpr passive=1 ready=%u\n",
+        !!query_regset_view && !!query_gpr_get);
 	query_access = (__typeof__(query_access))
 		nbdriver_ksym_lookup("ptrace_may_access");
 	query_task_call = (__typeof__(query_task_call))
@@ -1003,6 +1015,9 @@ int nbdriver_query_init(void)
 
 void nbdriver_query_exit(void)
 {
+    query_regset_view = NULL;
+    query_gpr_get = NULL;
+    query_gpr_jump = NULL;
 	query_lock_sighand = NULL;
 	query_task_call = NULL;
 	query_access = NULL;
@@ -1603,6 +1618,152 @@ reply:
 	return copy_to_user((void __user *)argument, &req, sizeof(req)) ? -EFAULT : ret;
 }
 
+/* Narrow GPR-only use of the native reader. It copies the native kernel's
+ * saved user frame, not a module-computed task_pt_regs location. Scheduling
+ * locks prevent this sleeping task from running throughout both copies.
+ * Never invoke arbitrary regset callbacks (FP may flush or mutate state). */
+static noinline const struct user_regset_view *NBDRIVER_NO_CFI
+query_native_view(struct task_struct *task)
+{
+    return query_regset_view(task);
+}
+
+static noinline int NBDRIVER_NO_CFI
+query_native_gpr(struct task_struct *task, const struct user_regset *set,
+                 struct user_pt_regs *regs)
+{
+    return query_gpr_get(task, set,
+        (struct membuf){ .p = regs, .left = sizeof(*regs) });
+}
+
+static int query_worker_saved(struct task_struct *task, void *argument)
+{
+    struct nbdriver_worker_snapshot *req = argument;
+    const struct user_regset_view *view;
+    const struct user_regset *set;
+    struct user_pt_regs first = {}, second = {};
+    unsigned int state;
+    unsigned int i;
+    int ret;
+
+    if (task == current || !pid_alive(task) ||
+        (READ_ONCE(task->flags) & PF_EXITING))
+        return -EAGAIN;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
+    state = READ_ONCE(task->__state);
+#else
+    state = READ_ONCE(task->state);
+#endif
+    if (state == TASK_RUNNING || state == TASK_WAKING || READ_ONCE(task->on_rq))
+        return -EAGAIN;
+#ifdef CONFIG_SMP
+    if (smp_load_acquire(&task->on_cpu))
+        return -EAGAIN;
+#endif
+    view = query_native_view(task);
+    if (!view || view->e_machine != EM_AARCH64 || !view->regsets || !view->n)
+        return -EOPNOTSUPP;
+    set = &view->regsets[0];
+    if (set->core_note_type != NT_PRSTATUS || !set->regset_get ||
+        (set->regset_get != query_gpr_get && set->regset_get != query_gpr_jump) ||
+        set->n != sizeof(first) / sizeof(u64) || set->size != sizeof(u64) ||
+        set->align != sizeof(u64) || set->bias)
+        return -EOPNOTSUPP;
+    ret = query_native_gpr(task, set, &first);
+    if (ret)
+        return ret < 0 ? ret : -EPROTO;
+    ret = query_native_gpr(task, set, &second);
+    if (ret || memcmp(&first, &second, sizeof(first)))
+        return ret < 0 ? ret : -EAGAIN;
+    /* The verified idle call waits through X19 on queue+8. X20..X28
+     * are captured payload, not fixed register-allocation identity: one
+     * observed worker keeps queue+12 in X22 rather than X27. */
+    if (first.pc != req->expected_pc || first.regs[30] != req->expected_lr ||
+        first.regs[0] != req->queue + 8 || first.regs[1] != 128 ||
+        first.regs[8] != 98 || first.regs[19] != req->queue + 8 ||
+        (first.pstate & PSR_MODE_MASK) != PSR_MODE_EL0t || !first.sp ||
+        (first.sp & 15))
+        return -EAGAIN;
+    req->tid = task_pid_vnr(task);
+    req->thread_start_ns = READ_ONCE(task->start_boottime);
+    req->sample_ns = ktime_get_ns();
+    for (i = 0; i < ARRAY_SIZE(req->x); ++i)
+        req->x[i] = first.regs[20 + i];
+    return 0;
+}
+
+static noinline int NBDRIVER_NO_CFI
+query_worker_call(struct task_struct *task, struct nbdriver_worker_snapshot *req)
+{
+    unsigned long flags;
+    int ret;
+    if (query_task_call)
+        return query_task_call(task, query_worker_saved, req);
+    raw_spin_lock_irqsave(&task->pi_lock, flags);
+    ret = query_worker_saved(task, req);
+    raw_spin_unlock_irqrestore(&task->pi_lock, flags);
+    return ret;
+}
+
+static long query_worker_snapshot(unsigned long argument)
+{
+    struct nbdriver_worker_snapshot req;
+    struct task_struct *leader, *task, **tasks;
+    unsigned int count = 0, i;
+    bool overflow = false;
+    int ret = -EAGAIN;
+
+    if (copy_from_user(&req, (void __user *)argument, sizeof(req)))
+        return -EFAULT;
+    req.tid = 0; req.thread_start_ns = req.sample_ns = 0;
+    req.scanned = 0; req.error = 0; memset(req.x, 0, sizeof(req.x));
+    if (req.version != NBDRIVER_WORKER_SNAPSHOT_VERSION || req.size != sizeof(req) ||
+        req.pid <= 0 || !req.expected_start_ns || req.expected_pc < 0x10000 ||
+        req.expected_lr < 0x10000 || (req.expected_pc & 3) || (req.expected_lr & 3) ||
+        req.queue < 0x10000 || (req.queue & 7) ||
+        req.expected_pc >= (1ULL << 48) || req.expected_lr >= (1ULL << 48) ||
+        req.queue >= (1ULL << 48) - 16) {
+        ret = -EINVAL; goto report;
+    }
+    if (!query_regset_view || !query_gpr_get) {
+        ret = -EOPNOTSUPP; goto report;
+    }
+    tasks = kcalloc(NBDRIVER_FIND_MAX_TASKS, sizeof(*tasks), GFP_KERNEL);
+    if (!tasks) { ret = -ENOMEM; goto report; }
+    leader = query_task(req.pid, req.pid, req.expected_start_ns, 0);
+    if (IS_ERR(leader)) { ret = PTR_ERR(leader); goto free_tasks; }
+    rcu_read_lock();
+    for_each_thread(leader, task) {
+        if (count == NBDRIVER_FIND_MAX_TASKS) { overflow = true; break; }
+        get_task_struct(task); tasks[count++] = task;
+    }
+    rcu_read_unlock();
+    query_put_task(leader);
+    if (overflow) { ret = -E2BIG; goto put_tasks; }
+    for (i = 0; i < count; ++i) {
+        task = tasks[i];
+        ret = query_lock_task(task);
+        if (ret) continue;
+        if (task_tgid_vnr(task) != req.pid ||
+            READ_ONCE(task->group_leader->start_boottime) != req.expected_start_ns)
+            ret = -ESTALE;
+        else { ++req.scanned; ret = query_worker_call(task, &req); }
+        up_read(nbdriver_task_exec_lock(task));
+        if (!ret) break;
+    }
+put_tasks:
+    for (i = 0; i < count; ++i) put_task_struct(tasks[i]);
+free_tasks:
+    kfree(tasks);
+report:
+    if (ret) {
+        req.tid = 0; req.thread_start_ns = req.sample_ns = 0;
+        memset(req.x, 0, sizeof(req.x));
+    }
+    req.error = ret;
+    return copy_to_user((void __user *)argument, &req, sizeof(req)) ? -EFAULT : ret;
+}
+
 long nbdriver_query_ioctl(unsigned int command, unsigned long argument)
 {
 	/* Match the read path: bootstrap also admits Android system callers. */
@@ -1616,6 +1777,7 @@ long nbdriver_query_ioctl(unsigned int command, unsigned long argument)
 	case NBDRIVER_IOC_THREAD_ENV: return query_environment(argument);
 	case NBDRIVER_IOC_THREAD_SIGNAL: return query_signal(argument);
 	case NBDRIVER_IOC_THREAD_FP: return query_fpstate(argument);
+	case NBDRIVER_IOC_WORKER_SNAPSHOT: return query_worker_snapshot(argument);
 	default: return -ENOTTY;
 	}
 }

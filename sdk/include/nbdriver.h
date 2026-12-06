@@ -333,6 +333,28 @@ struct nbdriver_thread_request {
 	char comm[NBDRIVER_THREAD_NAME_MAX];
 };
 
+/* Passive ARM64 worker snapshot: only a sleeping, off-CPU thread whose
+ * saved PC/LR and futex queue match is accepted. No stop, signal, breakpoint,
+ * target execution, register write or task/pt_regs offset is installed. */
+#define NBDRIVER_WORKER_SNAPSHOT_VERSION 1U
+struct nbdriver_worker_snapshot {
+    nbdriver_u32 version;
+    nbdriver_u32 size;
+    nbdriver_s32 pid;
+    nbdriver_s32 tid;
+    nbdriver_u64 expected_start_ns;
+    nbdriver_u64 expected_pc;
+    nbdriver_u64 expected_lr;
+    nbdriver_u64 queue;
+    nbdriver_u64 thread_start_ns;
+    nbdriver_u64 sample_ns;
+    nbdriver_u64 x[9]; /* X20..X28 of the matching saved user frame. */
+    nbdriver_u32 scanned;
+    nbdriver_s32 error;
+};
+#define NBDRIVER_IOC_WORKER_SNAPSHOT \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x32, struct nbdriver_worker_snapshot)
+
 struct nbdriver_thread_environment {
 	nbdriver_s32 pid;
 	nbdriver_s32 tid;
@@ -1156,6 +1178,32 @@ static inline int nbdriver_get_thread_id(int fd, int pid, const char *comm)
 		return -1;
 	}
 	return request.tid;
+}
+
+static inline int nbdriver_get_worker_snapshot(int fd, int pid,
+    nbdriver_u64 process_start, nbdriver_u64 pc, nbdriver_u64 lr,
+    nbdriver_u64 queue, struct nbdriver_worker_snapshot *out)
+{
+    int result;
+    if (!out) { errno = EINVAL; return -1; }
+    memset(out, 0, sizeof(*out));
+    if (fd < 0 || pid <= 0 || !process_start || !pc || !lr || !queue) {
+        errno = EINVAL; return -1;
+    }
+    out->version = NBDRIVER_WORKER_SNAPSHOT_VERSION;
+    out->size = sizeof(*out); out->pid = pid;
+    out->expected_start_ns = process_start;
+    out->expected_pc = pc; out->expected_lr = lr; out->queue = queue;
+    result = ioctl(fd, NBDRIVER_IOC_WORKER_SNAPSHOT, out);
+    if (result < 0) { int saved = errno; memset(out, 0, sizeof(*out)); errno = saved; return -1; }
+    if (out->version != NBDRIVER_WORKER_SNAPSHOT_VERSION ||
+        out->size != sizeof(*out) || out->pid != pid ||
+        out->expected_start_ns != process_start || out->expected_pc != pc ||
+        out->expected_lr != lr || out->queue != queue || out->tid <= 0 ||
+        !out->thread_start_ns || !out->sample_ns || out->error || out->scanned > 512) {
+        memset(out, 0, sizeof(*out)); errno = EPROTO; return -1;
+    }
+    return 0;
 }
 
 static inline int nbdriver_get_thread_environment(int fd, int pid, int tid,

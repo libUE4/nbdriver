@@ -326,6 +326,28 @@ struct nbdriver_thread_request {
 	char comm[NBDRIVER_THREAD_NAME_MAX];
 };
 
+/* Passive ARM64 worker snapshot: only a sleeping, off-CPU thread whose
+ * saved PC/LR and futex queue match is accepted. No stop, signal, breakpoint,
+ * target execution, register write or task/pt_regs offset is installed. */
+#define NBDRIVER_WORKER_SNAPSHOT_VERSION 1U
+struct nbdriver_worker_snapshot {
+    nbdriver_u32 version;
+    nbdriver_u32 size;
+    nbdriver_s32 pid;
+    nbdriver_s32 tid;
+    nbdriver_u64 expected_start_ns;
+    nbdriver_u64 expected_pc;
+    nbdriver_u64 expected_lr;
+    nbdriver_u64 queue;
+    nbdriver_u64 thread_start_ns;
+    nbdriver_u64 sample_ns;
+    nbdriver_u64 x[9]; /* X20..X28 of the matching saved user frame. */
+    nbdriver_u32 scanned;
+    nbdriver_s32 error;
+};
+#define NBDRIVER_IOC_WORKER_SNAPSHOT \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x32, struct nbdriver_worker_snapshot)
+
 struct nbdriver_thread_environment {
 	nbdriver_s32 pid;
 	nbdriver_s32 tid;
