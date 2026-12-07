@@ -1675,20 +1675,27 @@ static int query_worker_saved(struct task_struct *task, void *argument)
     if (query_regset_view && query_gpr_get) {
         view = query_native_view(task);
         if (!view || view->e_machine != EM_AARCH64 || !view->regsets || !view->n)
-            return -EOPNOTSUPP;
+            goto stack_fallback;
         set = &view->regsets[0];
         if (set->core_note_type != NT_PRSTATUS || !set->regset_get ||
             (set->regset_get != query_gpr_get && set->regset_get != query_gpr_jump) ||
             set->n != sizeof(first) / sizeof(u64) || set->size != sizeof(u64) ||
             set->align != sizeof(u64) || set->bias)
-            return -EOPNOTSUPP;
+            goto stack_fallback;
         ret = query_native_gpr(task, set, &first);
-        if (ret)
+        if (ret) {
+            if (ret == -EOPNOTSUPP)
+                goto stack_fallback;
             return ret < 0 ? ret : -EPROTO;
+        }
         ret = query_native_gpr(task, set, &second);
+        if (ret == -EOPNOTSUPP)
+            goto stack_fallback;
         if (ret || memcmp(&first, &second, sizeof(first)))
             return ret < 0 ? ret : -EAGAIN;
     } else {
+stack_fallback:
+        {
         /* ARM64 keeps the userspace exception frame at the fixed top of the
          * task's referenced kernel stack.  The task is already proven asleep,
          * off-CPU and protected by task_call_func or pi_lock.  Take two passive
@@ -1708,6 +1715,7 @@ static int query_worker_saved(struct task_struct *task, void *argument)
         stack = NULL;
         if (memcmp(&first, &second, sizeof(first)))
             return -EAGAIN;
+        }
     }
     /* The verified idle call waits through X19 on queue+8. X20..X28
      * are captured payload, not fixed register-allocation identity: one
