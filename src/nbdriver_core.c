@@ -972,6 +972,7 @@ long nbdriver_readv_ioctl(unsigned long argument)
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/sched/task_stack.h>
 #include <linux/smp.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -993,14 +994,17 @@ static int (*query_task_call)(struct task_struct *,
 static __typeof__(&__lock_task_sighand) query_lock_sighand;
 static typeof(&task_user_regset_view) query_regset_view;
 static user_regset_get2_fn *query_gpr_get, *query_gpr_jump;
+static void (*query_put_task_stack)(struct task_struct *);
 
 int nbdriver_query_init(void)
 {
     query_regset_view = (void *)nbdriver_ksym_lookup_optional("task_user_regset_view");
     query_gpr_get = (void *)nbdriver_ksym_lookup_optional("gpr_get");
     query_gpr_jump = (void *)nbdriver_ksym_lookup_optional("gpr_get.cfi_jt");
-    nbd_info("stage=worker_snapshot backend=native_gpr passive=1 ready=%u\n",
-        !!query_regset_view && !!query_gpr_get);
+    query_put_task_stack = (void *)nbdriver_ksym_lookup_optional("put_task_stack");
+    nbd_info("stage=worker_snapshot backend=%s passive=1 breakpoints=0\n",
+        query_regset_view && query_gpr_get ? "native_gpr" :
+        query_put_task_stack ? "task_stack" : "unavailable");
 	query_access = (__typeof__(query_access))
 		nbdriver_ksym_lookup("ptrace_may_access");
 	query_task_call = (__typeof__(query_task_call))
@@ -1018,6 +1022,7 @@ void nbdriver_query_exit(void)
     query_regset_view = NULL;
     query_gpr_get = NULL;
     query_gpr_jump = NULL;
+    query_put_task_stack = NULL;
 	query_lock_sighand = NULL;
 	query_task_call = NULL;
 	query_access = NULL;
@@ -1636,15 +1641,22 @@ query_native_gpr(struct task_struct *task, const struct user_regset *set,
         (struct membuf){ .p = regs, .left = sizeof(*regs) });
 }
 
+static noinline void NBDRIVER_NO_CFI
+query_release_task_stack(struct task_struct *task)
+{
+    query_put_task_stack(task);
+}
+
 static int query_worker_saved(struct task_struct *task, void *argument)
 {
     struct nbdriver_worker_snapshot *req = argument;
-    const struct user_regset_view *view;
-    const struct user_regset *set;
+    const struct user_regset_view *view = NULL;
+    const struct user_regset *set = NULL;
     struct user_pt_regs first = {}, second = {};
+    void *stack = NULL;
     unsigned int state;
     unsigned int i;
-    int ret;
+    int ret = 0;
 
     if (task == current || !pid_alive(task) ||
         (READ_ONCE(task->flags) & PF_EXITING))
@@ -1660,21 +1672,43 @@ static int query_worker_saved(struct task_struct *task, void *argument)
     if (smp_load_acquire(&task->on_cpu))
         return -EAGAIN;
 #endif
-    view = query_native_view(task);
-    if (!view || view->e_machine != EM_AARCH64 || !view->regsets || !view->n)
-        return -EOPNOTSUPP;
-    set = &view->regsets[0];
-    if (set->core_note_type != NT_PRSTATUS || !set->regset_get ||
-        (set->regset_get != query_gpr_get && set->regset_get != query_gpr_jump) ||
-        set->n != sizeof(first) / sizeof(u64) || set->size != sizeof(u64) ||
-        set->align != sizeof(u64) || set->bias)
-        return -EOPNOTSUPP;
-    ret = query_native_gpr(task, set, &first);
-    if (ret)
-        return ret < 0 ? ret : -EPROTO;
-    ret = query_native_gpr(task, set, &second);
-    if (ret || memcmp(&first, &second, sizeof(first)))
-        return ret < 0 ? ret : -EAGAIN;
+    if (query_regset_view && query_gpr_get) {
+        view = query_native_view(task);
+        if (!view || view->e_machine != EM_AARCH64 || !view->regsets || !view->n)
+            return -EOPNOTSUPP;
+        set = &view->regsets[0];
+        if (set->core_note_type != NT_PRSTATUS || !set->regset_get ||
+            (set->regset_get != query_gpr_get && set->regset_get != query_gpr_jump) ||
+            set->n != sizeof(first) / sizeof(u64) || set->size != sizeof(u64) ||
+            set->align != sizeof(u64) || set->bias)
+            return -EOPNOTSUPP;
+        ret = query_native_gpr(task, set, &first);
+        if (ret)
+            return ret < 0 ? ret : -EPROTO;
+        ret = query_native_gpr(task, set, &second);
+        if (ret || memcmp(&first, &second, sizeof(first)))
+            return ret < 0 ? ret : -EAGAIN;
+    } else {
+        /* ARM64 keeps the userspace exception frame at the fixed top of the
+         * task's referenced kernel stack.  The task is already proven asleep,
+         * off-CPU and protected by task_call_func or pi_lock.  Take two passive
+         * copies and require exact stability; this neither stops the task nor
+         * installs a probe, signal, breakpoint or register write. */
+        const struct pt_regs *regs;
+        if (!query_put_task_stack)
+            return -EOPNOTSUPP;
+        stack = try_get_task_stack(task);
+        if (!stack)
+            return -EAGAIN;
+        regs = (const struct pt_regs *)((char *)stack + THREAD_SIZE) - 1;
+        memcpy(&first, &regs->user_regs, sizeof(first));
+        barrier();
+        memcpy(&second, &regs->user_regs, sizeof(second));
+        query_release_task_stack(task);
+        stack = NULL;
+        if (memcmp(&first, &second, sizeof(first)))
+            return -EAGAIN;
+    }
     /* The verified idle call waits through X19 on queue+8. X20..X28
      * are captured payload, not fixed register-allocation identity: one
      * observed worker keeps queue+12 in X22 rather than X27. */
@@ -1724,9 +1758,6 @@ static long query_worker_snapshot(unsigned long argument)
         req.expected_pc >= (1ULL << 48) || req.expected_lr >= (1ULL << 48) ||
         req.queue >= (1ULL << 48) - 16) {
         ret = -EINVAL; goto report;
-    }
-    if (!query_regset_view || !query_gpr_get) {
-        ret = -EOPNOTSUPP; goto report;
     }
     tasks = kcalloc(NBDRIVER_FIND_MAX_TASKS, sizeof(*tasks), GFP_KERNEL);
     if (!tasks) { ret = -ENOMEM; goto report; }
