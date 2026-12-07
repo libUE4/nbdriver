@@ -270,8 +270,12 @@ static int work_wait_action(struct wait_bit_key *key, int mode)
 static noinline void NBDRIVER_NO_CFI
 work_wait_bit(struct nbdriver_delayed_work *work, unsigned long timeout)
 {
+	/* This is an idle scheduler thread, not an uninterruptible I/O owner.
+	 * Some vendor hung-task watchdogs panic after observing a D-state task
+	 * for 60 seconds.  TASK_INTERRUPTIBLE remains wakeable by wake_up_bit()
+	 * and kthread_stop(), while avoiding a false blocked-task minidump. */
 	work_wait_on_bit_timeout(&work->state, NBD_WORK_WAIT,
-		work_wait_action, TASK_UNINTERRUPTIBLE, timeout);
+		work_wait_action, TASK_INTERRUPTIBLE, timeout);
 }
 
 static noinline void NBDRIVER_NO_CFI
