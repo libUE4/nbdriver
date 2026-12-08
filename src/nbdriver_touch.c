@@ -412,12 +412,16 @@ static void nbdriver_touch_fill_locked(struct nbdriver_touch_snapshot *out)
 struct nbdriver_touch_discovery {
 	const struct device_type *input_type;
 	struct input_dev *result;
+	u64 area;
 };
 
 static int nbdriver_touch_match_device(struct device *device, void *data)
 {
 	struct nbdriver_touch_discovery *discovery = data;
 	struct input_dev *dev;
+	const struct input_absinfo *x;
+	const struct input_absinfo *y;
+	u64 area;
 
 	/*
 	 * input_class contains both input_dev and evdev/mousedev/joydev nodes.
@@ -434,10 +438,21 @@ static int nbdriver_touch_match_device(struct device *device, void *data)
 	if (!dev->mt || dev->mt->num_slots < 2 ||
 	    dev->mt->num_slots > NBDRIVER_TOUCH_SLOTS)
 		return 0;
+	x = nbdriver_touch_abs(dev, ABS_MT_POSITION_X);
+	y = nbdriver_touch_abs(dev, ABS_MT_POSITION_Y);
+	if (!x || !y || x->maximum <= x->minimum || y->maximum <= y->minimum)
+		return 0;
+	area = (u64)(x->maximum - x->minimum) *
+		(u64)(y->maximum - y->minimum);
+	if (discovery->result && area <= discovery->area)
+		return 0;
 	/* class_for_each_device drops its iterator reference before returning. */
 	get_device(&dev->dev);
+	if (discovery->result)
+		put_device(&discovery->result->dev);
 	discovery->result = dev;
-	return 1;
+	discovery->area = area;
+	return 0;
 }
 
 static struct input_dev *nbdriver_touch_find_device(void)
@@ -451,7 +466,10 @@ static struct input_dev *nbdriver_touch_find_device(void)
 	/* Missing type evidence must never fall back to a name/layout guess. */
 	if (!input_cls || !discovery.input_type)
 		return NULL;
-	/* Keep the GPL-exported call and the kernel's typed CFI callback check. */
+	/* Keep the GPL-exported call and the kernel's typed CFI callback check.
+	 * Foldables may register an inactive cover panel before the active primary
+	 * panel. Select the largest direct panel instead of depending on class
+	 * registration order. */
 	class_for_each_device(input_cls, NULL, &discovery,
 		nbdriver_touch_match_device);
 	return discovery.result;
