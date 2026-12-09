@@ -354,6 +354,29 @@ struct nbdriver_worker_snapshot {
 };
 #define NBDRIVER_IOC_WORKER_SNAPSHOT \
     _IOWR(NBDRIVER_IOC_MAGIC, 0x32, struct nbdriver_worker_snapshot)
+/* Passive ARM64 saved user-frame snapshot for one exact TID. The kernel only
+ * accepts a sleeping, off-CPU task and copies a stable saved frame twice.
+ * No stop, signal, breakpoint, target execution or register write occurs. */
+#define NBDRIVER_THREAD_SNAPSHOT_VERSION 1U
+#define NBDRIVER_THREAD_SNAPSHOT_GPRS 31U
+struct nbdriver_thread_snapshot {
+    nbdriver_u32 version;
+    nbdriver_u32 size;
+    nbdriver_s32 pid;
+    nbdriver_s32 tid;
+    nbdriver_u64 expected_start_ns;
+    nbdriver_u64 expected_thread_start_ns;
+    nbdriver_u64 sample_ns;
+    nbdriver_u64 pc;
+    nbdriver_u64 sp;
+    nbdriver_u64 pstate;
+    nbdriver_u64 x[NBDRIVER_THREAD_SNAPSHOT_GPRS];
+    nbdriver_u32 scanned;
+    nbdriver_s32 error;
+};
+#define NBDRIVER_IOC_THREAD_SNAPSHOT \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x33, struct nbdriver_thread_snapshot)
+
 
 struct nbdriver_thread_environment {
 	nbdriver_s32 pid;
@@ -1202,6 +1225,35 @@ static inline int nbdriver_get_worker_snapshot(int fd, int pid,
         out->expected_lr != lr || out->queue != queue || out->tid <= 0 ||
         !out->thread_start_ns || !out->sample_ns || out->error || out->scanned > 512) {
         memset(out, 0, sizeof(*out)); errno = EPROTO; return -1;
+    }
+    return 0;
+}
+
+static inline int nbdriver_get_thread_snapshot(int fd, int pid, int tid,
+    nbdriver_u64 process_start, nbdriver_u64 thread_start,
+    struct nbdriver_thread_snapshot *out)
+{
+    int result;
+    if (!out) { errno = EINVAL; return -1; }
+    memset(out, 0, sizeof(*out));
+    if (fd < 0 || pid <= 0 || tid <= 0 || !process_start) {
+        errno = EINVAL; return -1;
+    }
+    out->version = NBDRIVER_THREAD_SNAPSHOT_VERSION;
+    out->size = sizeof(*out);
+    out->pid = pid; out->tid = tid;
+    out->expected_start_ns = process_start;
+    out->expected_thread_start_ns = thread_start;
+    result = ioctl(fd, NBDRIVER_IOC_THREAD_SNAPSHOT, out);
+    if (result < 0) { int saved = errno; memset(out, 0, sizeof(*out)); errno = saved; return -1; }
+    if (out->version != NBDRIVER_THREAD_SNAPSHOT_VERSION ||
+        out->size != sizeof(*out) || out->pid != pid || out->tid != tid ||
+        out->expected_start_ns != process_start || !out->expected_thread_start_ns ||
+        !out->sample_ns || !out->pc || !out->sp || out->error || out->scanned != 1) {
+        memset(out, 0, sizeof(*out)); errno = EPROTO; return -1;
+    }
+    if (thread_start && out->expected_thread_start_ns != thread_start) {
+        memset(out, 0, sizeof(*out)); errno = ESTALE; return -1;
     }
     return 0;
 }

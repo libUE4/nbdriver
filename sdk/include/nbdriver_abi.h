@@ -347,6 +347,29 @@ struct nbdriver_worker_snapshot {
 };
 #define NBDRIVER_IOC_WORKER_SNAPSHOT \
     _IOWR(NBDRIVER_IOC_MAGIC, 0x32, struct nbdriver_worker_snapshot)
+/* Passive ARM64 saved user-frame snapshot for one exact TID. The kernel only
+ * accepts a sleeping, off-CPU task and copies a stable saved frame twice.
+ * No stop, signal, breakpoint, target execution or register write occurs. */
+#define NBDRIVER_THREAD_SNAPSHOT_VERSION 1U
+#define NBDRIVER_THREAD_SNAPSHOT_GPRS 31U
+struct nbdriver_thread_snapshot {
+    nbdriver_u32 version;
+    nbdriver_u32 size;
+    nbdriver_s32 pid;
+    nbdriver_s32 tid;
+    nbdriver_u64 expected_start_ns;
+    nbdriver_u64 expected_thread_start_ns;
+    nbdriver_u64 sample_ns;
+    nbdriver_u64 pc;
+    nbdriver_u64 sp;
+    nbdriver_u64 pstate;
+    nbdriver_u64 x[NBDRIVER_THREAD_SNAPSHOT_GPRS];
+    nbdriver_u32 scanned;
+    nbdriver_s32 error;
+};
+#define NBDRIVER_IOC_THREAD_SNAPSHOT \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x33, struct nbdriver_thread_snapshot)
+
 
 struct nbdriver_thread_environment {
 	nbdriver_s32 pid;

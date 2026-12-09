@@ -245,6 +245,7 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 	case NBDRIVER_IOC_THREAD_ENV:
 	case NBDRIVER_IOC_THREAD_FP:
 	case NBDRIVER_IOC_WORKER_SNAPSHOT:
+	case NBDRIVER_IOC_THREAD_SNAPSHOT:
 		return nbdriver_query_ioctl(command, argument);
 	case NBDRIVER_IOC_READV:
 		return nbdriver_readv_ioctl(argument);
@@ -1734,6 +1735,137 @@ stack_fallback:
     return 0;
 }
 
+static int query_thread_saved(struct task_struct *task, void *argument)
+{
+    struct nbdriver_thread_snapshot *req = argument;
+    const struct user_regset_view *view = NULL;
+    const struct user_regset *set = NULL;
+    struct user_pt_regs first = {}, second = {};
+    void *stack = NULL;
+    unsigned int state;
+    unsigned int i;
+    int ret = 0;
+
+    if (task == current || !pid_alive(task) ||
+        (READ_ONCE(task->flags) & PF_EXITING))
+        return -EAGAIN;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
+    state = READ_ONCE(task->__state);
+#else
+    state = READ_ONCE(task->state);
+#endif
+    if (state == TASK_RUNNING || state == TASK_WAKING || READ_ONCE(task->on_rq))
+        return -EAGAIN;
+#ifdef CONFIG_SMP
+    if (smp_load_acquire(&task->on_cpu))
+        return -EAGAIN;
+#endif
+    if (query_regset_view && query_gpr_get) {
+        view = query_native_view(task);
+        if (!view || view->e_machine != EM_AARCH64 || !view->regsets || !view->n)
+            goto stack_fallback;
+        set = &view->regsets[0];
+        if (set->core_note_type != NT_PRSTATUS || !set->regset_get ||
+            (set->regset_get != query_gpr_get && set->regset_get != query_gpr_jump) ||
+            set->n != sizeof(first) / sizeof(u64) || set->size != sizeof(u64) ||
+            set->align != sizeof(u64) || set->bias)
+            goto stack_fallback;
+        ret = query_native_gpr(task, set, &first);
+        if (ret) {
+            if (ret == -EOPNOTSUPP)
+                goto stack_fallback;
+            return ret < 0 ? ret : -EPROTO;
+        }
+        ret = query_native_gpr(task, set, &second);
+        if (ret == -EOPNOTSUPP)
+            goto stack_fallback;
+        if (ret || memcmp(&first, &second, sizeof(first)))
+            return ret < 0 ? ret : -EAGAIN;
+    } else {
+stack_fallback:
+        {
+        const struct pt_regs *regs;
+        if (!query_put_task_stack)
+            return -EOPNOTSUPP;
+        stack = try_get_task_stack(task);
+        if (!stack)
+            return -EAGAIN;
+        regs = (const struct pt_regs *)((char *)stack + THREAD_SIZE) - 1;
+        memcpy(&first, &regs->user_regs, sizeof(first));
+        barrier();
+        memcpy(&second, &regs->user_regs, sizeof(second));
+        query_release_task_stack(task);
+        stack = NULL;
+        if (memcmp(&first, &second, sizeof(first)))
+            return -EAGAIN;
+        }
+    }
+    if ((first.pstate & PSR_MODE_MASK) != PSR_MODE_EL0t || !first.pc ||
+        !first.sp || (first.sp & 15) || first.pc >= (1ULL << 48))
+        return -EAGAIN;
+    req->tid = task_pid_vnr(task);
+    req->expected_thread_start_ns = READ_ONCE(task->start_boottime);
+    req->sample_ns = ktime_get_ns();
+    req->pc = first.pc;
+    req->sp = first.sp;
+    req->pstate = first.pstate;
+    for (i = 0; i < ARRAY_SIZE(req->x); ++i)
+        req->x[i] = first.regs[i];
+    return 0;
+}
+
+static noinline int NBDRIVER_NO_CFI
+query_thread_call(struct task_struct *task, struct nbdriver_thread_snapshot *req)
+{
+    unsigned long flags;
+    int ret;
+
+    raw_spin_lock_irqsave(&task->pi_lock, flags);
+    ret = query_thread_saved(task, req);
+    raw_spin_unlock_irqrestore(&task->pi_lock, flags);
+    return ret;
+}
+
+static long query_thread_snapshot(unsigned long argument)
+{
+    struct nbdriver_thread_snapshot req;
+    struct task_struct *task;
+    int ret = -EAGAIN;
+
+    if (copy_from_user(&req, (void __user *)argument, sizeof(req)))
+        return -EFAULT;
+    req.sample_ns = req.pc = req.sp = req.pstate = 0;
+    req.scanned = 0;
+    req.error = 0;
+    memset(req.x, 0, sizeof(req.x));
+    if (req.version != NBDRIVER_THREAD_SNAPSHOT_VERSION ||
+        req.size != sizeof(req) || req.pid <= 0 || req.tid <= 0 ||
+        !req.expected_start_ns || req.expected_start_ns >= (1ULL << 63) ||
+        (req.expected_thread_start_ns && req.expected_thread_start_ns >= (1ULL << 63))) {
+        ret = -EINVAL;
+        goto report;
+    }
+    task = query_task(req.pid, req.tid, req.expected_start_ns,
+                      req.expected_thread_start_ns);
+    if (IS_ERR(task)) {
+        ret = PTR_ERR(task);
+        goto report;
+    }
+    req.pid = task_tgid_vnr(task);
+    req.expected_start_ns = READ_ONCE(task->group_leader->start_boottime);
+    req.expected_thread_start_ns = READ_ONCE(task->start_boottime);
+    req.scanned = 1;
+    ret = query_thread_call(task, &req);
+    query_put_task(task);
+report:
+    if (ret) {
+        req.sample_ns = req.pc = req.sp = req.pstate = 0;
+        memset(req.x, 0, sizeof(req.x));
+    }
+    req.error = ret;
+    return copy_to_user((void __user *)argument, &req, sizeof(req)) ? -EFAULT : ret;
+}
+
 static noinline int NBDRIVER_NO_CFI
 query_worker_call(struct task_struct *task, struct nbdriver_worker_snapshot *req)
 {
@@ -1817,6 +1949,7 @@ long nbdriver_query_ioctl(unsigned int command, unsigned long argument)
 	case NBDRIVER_IOC_THREAD_SIGNAL: return query_signal(argument);
 	case NBDRIVER_IOC_THREAD_FP: return query_fpstate(argument);
 	case NBDRIVER_IOC_WORKER_SNAPSHOT: return query_worker_snapshot(argument);
+	case NBDRIVER_IOC_THREAD_SNAPSHOT: return query_thread_snapshot(argument);
 	default: return -ENOTTY;
 	}
 }
