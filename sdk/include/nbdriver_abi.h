@@ -666,7 +666,7 @@ struct nbdriver_gpu_slots_request {
  * proof that a socket belongs exclusively to one PID. */
 #define NBDRIVER_FEATURE_UDP_CAPTURE (1U << 23)
 #define NBDRIVER_UDP_MAX_PAYLOAD 2048U
-#define NBDRIVER_UDP_RING_SIZE 256U
+#define NBDRIVER_UDP_RING_SIZE 4096U
 #define NBDRIVER_UDP_READ_MAX 32U
 #define NBDRIVER_UDP_F_TRUNCATED (1U << 0)
 #define NBDRIVER_UDP_F_GRO (1U << 1)
