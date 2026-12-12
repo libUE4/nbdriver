@@ -176,6 +176,8 @@ struct nbdriver_runtime_control {
 #define NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD 8U
 #define NBDRIVER_TOUCH_CAP_OVERRIDE_HELD (1U << 1)
 #define NBDRIVER_TOUCH_CAP_MULTI_OVERRIDE (1U << 2)
+/* HELD consumes reserved[0]=physical tracking_id+1; preserves that contact. */
+#define NBDRIVER_TOUCH_CAP_OVERRIDE_ID (1U << 3)
 
 
 struct nbdriver_touch_contact {

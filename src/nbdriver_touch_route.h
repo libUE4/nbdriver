@@ -35,6 +35,7 @@ struct nbdriver_route_override {
  bool active,physical_only;
  unsigned int virtual_slot;
  int slot,id,x,y,anchor_x,anchor_y;
+ unsigned int requested_identity;
  struct nbdriver_touch_capture_rect region;
 };
 
@@ -199,9 +200,11 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
                     if (k != route_index && route->overrides[k].active &&
                         route->overrides[k].slot == (int)i &&
                         route->overrides[k].id == contacts[i].value[0]) taken = true;
-                if (taken || contacts[i].value[0] < 0 || route->owner[i] != NBDRIVER_ROUTE_SYSTEM ||
-                    route->born_x[i] < r->left || route->born_x[i] >= r->right ||
-                    route->born_y[i] < r->top || route->born_y[i] >= r->bottom) continue;
+                if (taken || contacts[i].value[0] < 0 || route->owner[i] != NBDRIVER_ROUTE_SYSTEM) continue;
+                if (o->requested_identity) {
+                    if ((unsigned int)contacts[i].value[0] + 1U != o->requested_identity) continue;
+                } else if (route->born_x[i] < r->left || route->born_x[i] >= r->right ||
+                           route->born_y[i] < r->top || route->born_y[i] >= r->bottom) continue;
                 selected = (int)i;break;
             }
         }

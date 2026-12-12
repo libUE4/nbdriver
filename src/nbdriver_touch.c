@@ -948,6 +948,7 @@ static int nbdriver_touch_override_locked(struct file *owner,
         o->region=region;o->virtual_slot=request->slot;o->slot=-1;o->id=-1;
         o->x=o->anchor_x=x;o->y=o->anchor_y=y;
         o->physical_only=request->operation==NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD;
+        o->requested_identity=o->physical_only?request->reserved[0]:0;
         o->active=true;
     }
 unlock:
@@ -971,7 +972,7 @@ static long nbdriver_touch_virtual_ioctl(struct file *owner,
 	mutex_lock(&nbdriver_touch_virtual_lock);
 	if (request.operation == NBDRIVER_TOUCH_VIRTUAL_QUERY) {
 		request.reserved[0] = nbdriver_capture_registered && nbdriver_capture_pass_values ?
-			(NBDRIVER_TOUCH_CAP_OVERRIDE | NBDRIVER_TOUCH_CAP_OVERRIDE_HELD | NBDRIVER_TOUCH_CAP_MULTI_OVERRIDE) : 0;
+			(NBDRIVER_TOUCH_CAP_OVERRIDE | NBDRIVER_TOUCH_CAP_OVERRIDE_HELD | NBDRIVER_TOUCH_CAP_MULTI_OVERRIDE | NBDRIVER_TOUCH_CAP_OVERRIDE_ID) : 0;
 		ret = 0;
 	} else if (request.operation == NBDRIVER_TOUCH_VIRTUAL_OVERRIDE ||
                request.operation == NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD)
