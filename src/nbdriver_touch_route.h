@@ -36,6 +36,13 @@ struct nbdriver_touch_route {
 	unsigned int contact_epoch[NBDRIVER_ROUTE_SLOTS];
 	unsigned int epoch;
 	int identity[NBDRIVER_ROUTE_SLOTS];
+	int born_x[NBDRIVER_ROUTE_SLOTS], born_y[NBDRIVER_ROUTE_SLOTS];
+	/* Replace output coordinates only. Physical MT state/snapshot remain
+	 * untouched so release hands back the latest real finger position. */
+	bool override_active;
+	unsigned int override_virtual;
+	int override_slot, override_id, override_x, override_y;
+	struct nbdriver_touch_capture_rect override_region;
 	struct nbdriver_route_contact sent[NBDRIVER_ROUTE_SLOTS];
 	int slot;
 	unsigned int sent_keys;
@@ -80,6 +87,8 @@ static void nbdriver_route_seed(struct nbdriver_touch_route *route,
 		route->identity[i] = contacts[i].value[0];
 		route->owner[i] = NBDRIVER_ROUTE_SYSTEM;
 		route->sent[i] = contacts[i];
+		route->born_x[i] = contacts[i].value[1];
+		route->born_y[i] = contacts[i].value[2];
 	}
 	route->slot = slot;
 	route->sent_keys = keys;
@@ -159,12 +168,40 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		int id = c->value[0];
 		if (route->identity[i] != id) {
 			route->identity[i] = id;
+			route->born_x[i] = c->value[1];
+			route->born_y[i] = c->value[2];
 			route->contact_epoch[i] = route->epoch;
 			route->owner[i] = id >= 0 && i < physical_slots && capture &&
 				nbdriver_route_inside(route, c->value[1], c->value[2]) ?
 				NBDRIVER_ROUTE_UI : NBDRIVER_ROUTE_SYSTEM;
 		}
-		if (id >= 0 && (i >= physical_slots || route->owner[i] == NBDRIVER_ROUTE_SYSTEM)) {
+	}
+	if (route->override_active) {
+		const struct nbdriver_touch_capture_rect *r = &route->override_region;
+		int selected = route->override_slot;
+		/* Never inherit a reused slot or a contact captured by the menu. */
+		if (selected < 0 || selected >= (int)physical_slots ||
+		    contacts[selected].value[0] != route->override_id ||
+		    route->owner[selected] != NBDRIVER_ROUTE_SYSTEM)
+			selected = -1;
+		if (selected < 0) {
+			for (i = 0; i < physical_slots; ++i) {
+				if (contacts[i].value[0] < 0 || route->owner[i] != NBDRIVER_ROUTE_SYSTEM ||
+				    route->born_x[i] < r->left || route->born_x[i] >= r->right ||
+				    route->born_y[i] < r->top || route->born_y[i] >= r->bottom)
+					continue;
+				selected = (int)i;
+				break;
+			}
+		}
+		route->override_slot = selected;
+		route->override_id = selected >= 0 ? contacts[selected].value[0] : -1;
+	}
+	for (i = 0; i < slots; ++i) {
+		int id = contacts[i].value[0];
+		bool replaced = route->override_active && route->override_slot >= 0 &&
+			i == physical_slots + route->override_virtual;
+		if (!replaced && id >= 0 && (i >= physical_slots || route->owner[i] == NBDRIVER_ROUTE_SYSTEM)) {
 			++live;
 			if (primary < 0)
 				primary = (int)i;
@@ -183,10 +220,21 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 	}
 	for (i = 0; i < slots; ++i) {
 		const struct nbdriver_route_contact *c = &contacts[i];
+		struct nbdriver_route_contact overridden;
 		struct nbdriver_route_contact *old = &route->sent[i];
 		int id = c->value[0];
 		bool visible = id >= 0 && (i >= physical_slots ||
 			route->owner[i] == NBDRIVER_ROUTE_SYSTEM);
+		if (route->override_active && route->override_slot >= 0) {
+			if (i == physical_slots + route->override_virtual)
+				visible = false;
+			if (i == (unsigned int)route->override_slot) {
+				overridden = *c;
+				overridden.value[1] = route->override_x;
+				overridden.value[2] = route->override_y;
+				c = &overridden;
+			}
+		}
 		if (old->value[0] >= 0 && (!visible || old->value[0] != id)) {
 			if (route->slot != (int)i) {
 				nbdriver_route_emit(route, &n, EV_ABS, ABS_MT_SLOT, i);
@@ -214,7 +262,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		static const unsigned short codes[] = {ABS_X, ABS_Y, ABS_PRESSURE, ABS_TOOL_WIDTH};
 		static const unsigned int attributes[] = {1, 2, 3, 6};
 		for (j = 0; j < 4; ++j) {
-			int value = contacts[primary].value[attributes[j]];
+			int value = route->sent[primary].value[attributes[j]];
 			if ((legacy & (1U << j)) && value != route->sent_legacy[j]) {
 				nbdriver_route_emit(route, &n, EV_ABS, codes[j], value);
 				route->sent_legacy[j] = value;
