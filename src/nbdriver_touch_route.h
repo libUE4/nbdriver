@@ -32,7 +32,7 @@ struct nbdriver_route_contact {
 /* One independent output route per reserved virtual slot. Physical-only
  * routes never synthesize another DOWN after the user's skill finger lifts. */
 struct nbdriver_route_override {
- bool active,physical_only;
+ bool active,physical_only,sealed;
  unsigned int virtual_slot;
  int slot,id,x,y,anchor_x,anchor_y;
  unsigned int requested_identity;
@@ -189,6 +189,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
         int selected = o->slot;
         bool was_physical = selected >= 0;
         if (!o->active) continue;
+        if (o->sealed) {o->slot=-1;o->id=-1;continue;}
         if (selected < 0 || selected >= (int)physical_slots ||
             contacts[selected].value[0] != o->id || route->owner[selected] != NBDRIVER_ROUTE_SYSTEM)
             selected = -1;
@@ -209,6 +210,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
             }
         }
         o->slot = selected;o->id = selected >= 0 ? contacts[selected].value[0] : -1;
+        if (o->requested_identity && was_physical && selected < 0) o->sealed=true;
         fallback_down[route_index] = !o->physical_only && was_physical && selected < 0;
     }
 	for (i = 0; i < slots; ++i) {

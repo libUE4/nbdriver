@@ -949,6 +949,7 @@ static int nbdriver_touch_override_locked(struct file *owner,
         o->x=o->anchor_x=x;o->y=o->anchor_y=y;
         o->physical_only=request->operation==NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD;
         o->requested_identity=o->physical_only?request->reserved[0]:0;
+        o->sealed=false;
         o->active=true;
     }
 unlock:
