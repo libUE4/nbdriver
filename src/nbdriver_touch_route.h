@@ -9,7 +9,7 @@
 #define NBDRIVER_ROUTE_SLOTS 32U
 #define NBDRIVER_ROUTE_INPUT_MAX 768U
 #define NBDRIVER_ROUTE_VALUES (NBDRIVER_ROUTE_INPUT_MAX + \
-    NBDRIVER_ROUTE_SLOTS * (NBDRIVER_ROUTE_AXES + 2U) + 16U)
+    NBDRIVER_ROUTE_SLOTS * (NBDRIVER_ROUTE_AXES + 2U) + 40U)
 #define NBDRIVER_ROUTE_SYSTEM 1U
 #define NBDRIVER_ROUTE_UI 2U
 
@@ -44,6 +44,10 @@ struct nbdriver_touch_route {
 	int override_slot, override_id, override_x, override_y;
 	int override_anchor_x, override_anchor_y;
 	struct nbdriver_touch_capture_rect override_region;
+    bool release_aim, release_done;
+    int release_x, release_y;
+    unsigned long long release_expires_ns, now_ns;
+    unsigned int release_frames;
 	struct nbdriver_route_contact sent[NBDRIVER_ROUTE_SLOTS];
 	int slot;
 	unsigned int sent_keys;
@@ -148,6 +152,27 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 	unsigned int i, j, n = 0, live = 0;
 	int primary = -1;
 	bool fallback_down = false;
+    /* Emit a complete final MOVE on the SAME identity before its physical
+     * UP (or slot reuse). No new DOWN and no sleeping under the input lock. */
+    if (route->override_active && route->release_aim && !route->release_done) {
+        int selected = route->override_slot;
+        if (selected >= 0 && selected < (int)physical_slots &&
+            route->sent[selected].value[0] == route->override_id &&
+            contacts[selected].value[0] != route->override_id) {
+            if (contacts[selected].value[0] < 0 && route->now_ns <= route->release_expires_ns &&
+                route->owner[selected] == NBDRIVER_ROUTE_SYSTEM) {
+                nbdriver_route_emit(route, &n, EV_ABS, ABS_MT_SLOT, selected);
+                nbdriver_route_emit(route, &n, EV_ABS, ABS_MT_POSITION_X, route->release_x);
+                nbdriver_route_emit(route, &n, EV_ABS, ABS_MT_POSITION_Y, route->release_y);
+                route->sent[selected].value[1] = route->release_x;
+                route->sent[selected].value[2] = route->release_y;
+                route->slot = selected;
+                nbdriver_route_emit(route, &n, EV_SYN, SYN_REPORT, 0);
+                ++route->release_frames;
+            }
+            route->release_done = true;
+        }
+    }
 	/* Caller proves count <= INPUT_MAX and slots <= ROUTE_SLOTS. Each slot
 	 * adds at most SLOT + UP + fourteen axes; keys + legacy axes + SYN fit. */
 	for (i = 0; i < count; ++i) {
@@ -187,7 +212,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		    contacts[selected].value[0] != route->override_id ||
 		    route->owner[selected] != NBDRIVER_ROUTE_SYSTEM)
 			selected = -1;
-		if (selected < 0) {
+		if (selected < 0 && !route->release_done) {
 			for (i = 0; i < physical_slots; ++i) {
 				if (contacts[i].value[0] < 0 || route->owner[i] != NBDRIVER_ROUTE_SYSTEM ||
 				    route->born_x[i] < r->left || route->born_x[i] >= r->right ||
@@ -199,11 +224,11 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		}
 		route->override_slot = selected;
 		route->override_id = selected >= 0 ? contacts[selected].value[0] : -1;
-		fallback_down = was_physical && selected < 0;
+		fallback_down = !route->release_aim && was_physical && selected < 0;
 	}
 	for (i = 0; i < slots; ++i) {
 		int id = contacts[i].value[0];
-		bool replaced = route->override_active && route->override_slot >= 0 &&
+		bool replaced = route->override_active && (route->override_slot >= 0 || route->release_aim) &&
 			i == physical_slots + route->override_virtual;
 		if (!replaced && id >= 0 && (i >= physical_slots || route->owner[i] == NBDRIVER_ROUTE_SYSTEM)) {
 			++live;
@@ -229,7 +254,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		int id = c->value[0];
 		bool visible = id >= 0 && (i >= physical_slots ||
 			route->owner[i] == NBDRIVER_ROUTE_SYSTEM);
-		if (route->override_active && route->override_slot >= 0) {
+		if (route->override_active && (route->override_slot >= 0 || route->release_aim)) {
 			if (i == physical_slots + route->override_virtual)
 				visible = false;
 			if (i == (unsigned int)route->override_slot) {

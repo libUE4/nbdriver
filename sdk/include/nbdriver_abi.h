@@ -173,6 +173,9 @@ struct nbdriver_runtime_control {
 #define NBDRIVER_TOUCH_VIRTUAL_QUERY 6U
 #define NBDRIVER_TOUCH_VIRTUAL_OVERRIDE 7U
 #define NBDRIVER_TOUCH_CAP_OVERRIDE (1U << 0)
+/* Existing OVERRIDE/MOVE: reserved[0] flags, reserved[1] packed final X/Y. */
+#define NBDRIVER_TOUCH_CAP_RELEASE_AIM (1U << 1)
+#define NBDRIVER_TOUCH_RELEASE_AIM (1U << 0)
 
 
 struct nbdriver_touch_contact {
