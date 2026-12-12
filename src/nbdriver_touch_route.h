@@ -42,6 +42,7 @@ struct nbdriver_touch_route {
 	bool override_active;
 	unsigned int override_virtual;
 	int override_slot, override_id, override_x, override_y;
+	int override_anchor_x, override_anchor_y;
 	struct nbdriver_touch_capture_rect override_region;
 	struct nbdriver_route_contact sent[NBDRIVER_ROUTE_SLOTS];
 	int slot;
@@ -146,6 +147,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 {
 	unsigned int i, j, n = 0, live = 0;
 	int primary = -1;
+	bool fallback_down = false;
 	/* Caller proves count <= INPUT_MAX and slots <= ROUTE_SLOTS. Each slot
 	 * adds at most SLOT + UP + fourteen axes; keys + legacy axes + SYN fit. */
 	for (i = 0; i < count; ++i) {
@@ -179,6 +181,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 	if (route->override_active) {
 		const struct nbdriver_touch_capture_rect *r = &route->override_region;
 		int selected = route->override_slot;
+		bool was_physical = selected >= 0;
 		/* Never inherit a reused slot or a contact captured by the menu. */
 		if (selected < 0 || selected >= (int)physical_slots ||
 		    contacts[selected].value[0] != route->override_id ||
@@ -196,6 +199,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		}
 		route->override_slot = selected;
 		route->override_id = selected >= 0 ? contacts[selected].value[0] : -1;
+		fallback_down = was_physical && selected < 0;
 	}
 	for (i = 0; i < slots; ++i) {
 		int id = contacts[i].value[0];
@@ -234,6 +238,14 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 				overridden.value[2] = route->override_y;
 				c = &overridden;
 			}
+		}
+		if (fallback_down && i == physical_slots + route->override_virtual) {
+			/* A floating joystick needs a new DOWN at the wheel anchor,
+			 * then the next MOVE at the requested escape coordinate. */
+			overridden = *c;
+			overridden.value[1] = route->override_anchor_x;
+			overridden.value[2] = route->override_anchor_y;
+			c = &overridden;
 		}
 		if (old->value[0] >= 0 && (!visible || old->value[0] != id)) {
 			if (route->slot != (int)i) {

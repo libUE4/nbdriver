@@ -960,6 +960,8 @@ static int nbdriver_touch_override_locked(struct file *owner,
 		ret = -EINVAL;
 		goto unlock;
 	}
+	nbdriver_capture_route.override_anchor_x = nbdriver_capture_route.override_x;
+	nbdriver_capture_route.override_anchor_y = nbdriver_capture_route.override_y;
 	nbdriver_capture_route.override_active = true;
 unlock:
 	spin_unlock_irqrestore(&nbdriver_touch_lock, flags);
