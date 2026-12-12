@@ -165,6 +165,18 @@ struct nbdriver_runtime_control {
 #define NBDRIVER_TOUCH_VIRTUAL_MOVE    3U
 #define NBDRIVER_TOUCH_VIRTUAL_UP      4U
 #define NBDRIVER_TOUCH_VIRTUAL_DESTROY 5U
+/* ABI v1 additive operations; ioctl number and request size stay unchanged.
+ * QUERY returns supported route bits in reserved[0]. OVERRIDE consumes the
+ * wheel rectangle in x_min/x_max/y_min/y_max (screen coordinates), plus x/y
+ * desired output. MOVE updates the output; UP atomically restores the real
+ * finger. reserved[1] returns physical tracking_id+1, or 0 for a virtual touch. */
+#define NBDRIVER_TOUCH_VIRTUAL_QUERY 6U
+#define NBDRIVER_TOUCH_VIRTUAL_OVERRIDE 7U
+#define NBDRIVER_TOUCH_CAP_OVERRIDE (1U << 0)
+#define NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD 8U
+#define NBDRIVER_TOUCH_CAP_OVERRIDE_HELD (1U << 1)
+#define NBDRIVER_TOUCH_CAP_MULTI_OVERRIDE (1U << 2)
+
 
 struct nbdriver_touch_contact {
 	nbdriver_s32 tracking_id;

@@ -83,6 +83,7 @@ struct nbdriver_touch_virtual_state {
 	unsigned long merged_keys;
 	unsigned long frames;
 	unsigned long last_event_jiffies;
+	unsigned long slot_event_jiffies[NBDRIVER_TOUCH_VIRTUAL_MAX];
 	bool initialized;
 };
 
@@ -547,6 +548,18 @@ static int NBDRIVER_NO_CFI nbdriver_touch_virtual_report_locked(unsigned int slo
 	 * original range for this one virtual transaction, then restore it before
 	 * returning to the physical stream. */
 	WRITE_ONCE(mt->num_slots, nbdriver_touch_virtual.original_slots);
+	/* route_frame owns output substitution; never write override coordinates
+	 * into the physical MT table or its snapshot. UP restores it in this frame. */
+	{
+		unsigned long route_flags;
+		spin_lock_irqsave(&nbdriver_touch_lock, route_flags);
+        struct nbdriver_route_override *o = &nbdriver_capture_route.overrides[slot];
+        if (o->active) {
+            if (touching) {o->x=x;o->y=y;}
+            else {o->active=false;o->slot=-1;o->id=-1;}
+        }
+		spin_unlock_irqrestore(&nbdriver_touch_lock, route_flags);
+	}
 	nbdriver_touch_handle_event(dev, EV_ABS, ABS_MT_SLOT, (int)hardware_slot);
 	if (touching) {
 		nbdriver_touch_handle_event(dev, EV_ABS, ABS_MT_TRACKING_ID,
@@ -619,24 +632,14 @@ static void nbdriver_touch_virtual_watchdog(struct work_struct *work)
 	mutex_lock(&nbdriver_touch_virtual_lock);
 	if (nbdriver_touch_virtual.initialized) {
 		for (i = 0; i < nbdriver_touch_virtual.virtual_slots; ++i) {
-			if (nbdriver_touch_virtual.active[i]) {
-				active = true;
-				break;
-			}
-		}
-		if (active && time_after_eq(jiffies,
-				nbdriver_touch_virtual.last_event_jiffies + timeout)) {
-			nbd_info("stage=touch_virtual operation=watchdog_release status=stale timeout_ms=%u owner_pid=%d\n",
-				NBDRIVER_TOUCH_WATCHDOG_MS,
-				 nbdriver_touch_virtual.owner ?
-				 task_tgid_nr(current) : 0);
-			for (i = 0; i < nbdriver_touch_virtual.virtual_slots; ++i) {
-				if (!nbdriver_touch_virtual.active[i])
-					continue;
+			if (!nbdriver_touch_virtual.active[i]) continue;
+			if (time_after_eq(jiffies, nbdriver_touch_virtual.slot_event_jiffies[i] + timeout)) {
+				nbd_info("stage=touch_virtual operation=watchdog_release status=stale slot=%u timeout_ms=%u\n",
+					i, NBDRIVER_TOUCH_WATCHDOG_MS);
 				if (!nbdriver_touch_virtual_report_locked(i, 0, 0, false))
 					nbdriver_touch_virtual.active[i] = false;
 			}
-			active = false;
+			active |= nbdriver_touch_virtual.active[i];
 		}
 	}
 	mutex_unlock(&nbdriver_touch_virtual_lock);
@@ -841,6 +844,7 @@ static int nbdriver_touch_virtual_event_locked(
 			nbdriver_touch_virtual.active[slot] = false;
 		else {
 			nbdriver_touch_virtual.last_event_jiffies = jiffies;
+			nbdriver_touch_virtual.slot_event_jiffies[slot] = jiffies;
 			nbdriver_schedule_delayed_work(&nbdriver_touch_watchdog_work,
 				msecs_to_jiffies(NBDRIVER_TOUCH_WATCHDOG_MS));
 		}
@@ -852,13 +856,15 @@ static int nbdriver_touch_virtual_event_locked(
 		ret = nbdriver_touch_virtual_report_locked(slot, x, y, true);
 		if (!ret) {
 			nbdriver_touch_virtual.last_event_jiffies = jiffies;
+			nbdriver_touch_virtual.slot_event_jiffies[slot] = jiffies;
 			nbdriver_schedule_delayed_work(&nbdriver_touch_watchdog_work,
 				msecs_to_jiffies(NBDRIVER_TOUCH_WATCHDOG_MS));
 		}
 		return ret;
 	}
 	if (request->operation == NBDRIVER_TOUCH_VIRTUAL_UP) {
-		if (!nbdriver_touch_virtual.active[slot])
+		if (!nbdriver_touch_virtual.active[slot] &&
+		    !nbdriver_capture_route.overrides[slot].active)
 			return -ENOENT;
 		ret = nbdriver_touch_virtual_report_locked(slot, 0, 0, false);
 		if (!ret)
@@ -866,6 +872,88 @@ static int nbdriver_touch_virtual_event_locked(
 		return ret;
 	}
 	return -EINVAL;
+}
+
+static int nbdriver_touch_override_locked(struct file *owner,
+	struct nbdriver_touch_virtual_request *request)
+{
+	struct input_dev *dev = nbdriver_touch_virtual.dev;
+	struct nbdriver_route_contact *contacts = nbdriver_capture_contacts_buffer;
+	struct nbdriver_touch_capture_rect region;
+	unsigned long event_flags, flags;
+	unsigned int i, slots, keys = 0;
+	static const unsigned int legacy_axes[] = {ABS_X, ABS_Y, ABS_PRESSURE, ABS_TOOL_WIDTH};
+	int ret = 0;
+	if (!nbdriver_capture_registered || !nbdriver_capture_pass_values)
+		return -EOPNOTSUPP;
+	if (!nbdriver_touch_virtual.initialized || !dev)
+		return -ENODEV;
+	if (nbdriver_touch_virtual.owner != owner)
+		return -EPERM;
+	if (request->slot >= nbdriver_touch_virtual.virtual_slots ||
+	    !request->screen_width || !request->screen_height ||
+	    request->screen_width > 8192U || request->screen_height > 8192U ||
+	    request->x_min < 0 || request->y_min < 0 ||
+	    request->x_max > (int)request->screen_width || request->y_max > (int)request->screen_height ||
+	    request->x_min >= request->x_max || request->y_min >= request->y_max)
+		return -EINVAL;
+	region = (struct nbdriver_touch_capture_rect) {
+		.left = nbdriver_touch_virtual_coordinate(request->x_min, request->screen_width,
+			nbdriver_touch_virtual.x_min, nbdriver_touch_virtual.x_max),
+		.right = nbdriver_touch_virtual_coordinate(request->x_max, request->screen_width,
+			nbdriver_touch_virtual.x_min, nbdriver_touch_virtual.x_max),
+		.top = nbdriver_touch_virtual_coordinate(request->y_min, request->screen_height,
+			nbdriver_touch_virtual.y_min, nbdriver_touch_virtual.y_max),
+		.bottom = nbdriver_touch_virtual_coordinate(request->y_max, request->screen_height,
+			nbdriver_touch_virtual.y_min, nbdriver_touch_virtual.y_max),
+	};
+	if (region.right <= region.left || region.bottom <= region.top)
+		return -EINVAL;
+	spin_lock_irqsave(&dev->event_lock, event_flags);
+	spin_lock_irqsave(&nbdriver_touch_lock, flags);
+	if (nbdriver_capture_device && nbdriver_capture_device != dev) {
+		ret = -EXDEV;
+		goto unlock;
+	}
+	if (!dev->mt || dev->max_vals > NBDRIVER_ROUTE_INPUT_MAX ||
+	    nbdriver_touch_virtual.original_slots > NBDRIVER_TOUCH_SLOTS) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+
+	slots = nbdriver_capture_contacts(dev, contacts);
+	if (!slots) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+	if (!nbdriver_capture_route.routing) {
+		for (i = 0; i < ARRAY_SIZE(nbdriver_route_keys); ++i)
+			if (test_bit(nbdriver_route_keys[i], dev->key)) keys |= 1U << i;
+		nbdriver_route_seed(&nbdriver_capture_route, contacts, slots,
+			dev->absinfo[ABS_MT_SLOT].value, keys);
+		for (i = 0; i < ARRAY_SIZE(legacy_axes); ++i)
+			nbdriver_capture_route.sent_legacy[i] = dev->absinfo[legacy_axes[i]].value;
+	}
+	if (!nbdriver_capture_device) {
+		get_device(&dev->dev);
+		nbdriver_capture_device = dev;
+	}
+    {
+        struct nbdriver_route_override *o = &nbdriver_capture_route.overrides[request->slot];
+        int x = nbdriver_touch_virtual_coordinate(request->x, request->screen_width,
+            nbdriver_touch_virtual.x_min, nbdriver_touch_virtual.x_max);
+        int y = nbdriver_touch_virtual_coordinate(request->y, request->screen_height,
+            nbdriver_touch_virtual.y_min, nbdriver_touch_virtual.y_max);
+        if (x < 0 || y < 0) {ret=-EINVAL;goto unlock;}
+        o->region=region;o->virtual_slot=request->slot;o->slot=-1;o->id=-1;
+        o->x=o->anchor_x=x;o->y=o->anchor_y=y;
+        o->physical_only=request->operation==NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD;
+        o->active=true;
+    }
+unlock:
+	spin_unlock_irqrestore(&nbdriver_touch_lock, flags);
+	spin_unlock_irqrestore(&dev->event_lock, event_flags);
+	return ret;
 }
 
 static long nbdriver_touch_virtual_ioctl(struct file *owner,
@@ -881,7 +969,14 @@ static long nbdriver_touch_virtual_ioctl(struct file *owner,
 	    request.size != sizeof(request))
 		return -EPROTO;
 	mutex_lock(&nbdriver_touch_virtual_lock);
-	if (request.operation == NBDRIVER_TOUCH_VIRTUAL_INIT)
+	if (request.operation == NBDRIVER_TOUCH_VIRTUAL_QUERY) {
+		request.reserved[0] = nbdriver_capture_registered && nbdriver_capture_pass_values ?
+			(NBDRIVER_TOUCH_CAP_OVERRIDE | NBDRIVER_TOUCH_CAP_OVERRIDE_HELD | NBDRIVER_TOUCH_CAP_MULTI_OVERRIDE) : 0;
+		ret = 0;
+	} else if (request.operation == NBDRIVER_TOUCH_VIRTUAL_OVERRIDE ||
+               request.operation == NBDRIVER_TOUCH_VIRTUAL_OVERRIDE_HELD)
+		ret = nbdriver_touch_override_locked(owner, &request);
+	else if (request.operation == NBDRIVER_TOUCH_VIRTUAL_INIT)
 		ret = nbdriver_touch_virtual_init_locked(owner, &request);
 	else if (request.operation == NBDRIVER_TOUCH_VIRTUAL_DESTROY) {
 		if (!nbdriver_touch_virtual.initialized)
@@ -895,6 +990,16 @@ static long nbdriver_touch_virtual_ioctl(struct file *owner,
 	} else
 		ret = nbdriver_touch_virtual_event_locked(owner, &request);
 	request.error = ret;
+	{
+		unsigned long flags;
+		spin_lock_irqsave(&nbdriver_touch_lock, flags);
+        request.reserved[1] = 0;
+        if (nbdriver_touch_virtual.owner == owner && request.slot < 4) {
+            const struct nbdriver_route_override *o = &nbdriver_capture_route.overrides[request.slot];
+            if (o->active && o->id >= 0) request.reserved[1] = (unsigned int)o->id + 1U;
+        }
+		spin_unlock_irqrestore(&nbdriver_touch_lock, flags);
+	}
 	request.active = nbdriver_touch_virtual.initialized ? 1U : 0U;
 	mutex_unlock(&nbdriver_touch_virtual_lock);
 	return copy_to_user((void __user *)argument, &request, sizeof(request)) ?

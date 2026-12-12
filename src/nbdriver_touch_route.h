@@ -29,6 +29,15 @@ struct nbdriver_route_contact {
 	int value[NBDRIVER_ROUTE_AXES];
 };
 
+/* One independent output route per reserved virtual slot. Physical-only
+ * routes never synthesize another DOWN after the user's skill finger lifts. */
+struct nbdriver_route_override {
+ bool active,physical_only;
+ unsigned int virtual_slot;
+ int slot,id,x,y,anchor_x,anchor_y;
+ struct nbdriver_touch_capture_rect region;
+};
+
 struct nbdriver_touch_route {
 	struct nbdriver_touch_capture_rect rects[NBDRIVER_TOUCH_CAPTURE_RECTS];
 	unsigned int rect_count;
@@ -36,6 +45,8 @@ struct nbdriver_touch_route {
 	unsigned int contact_epoch[NBDRIVER_ROUTE_SLOTS];
 	unsigned int epoch;
 	int identity[NBDRIVER_ROUTE_SLOTS];
+	int born_x[NBDRIVER_ROUTE_SLOTS], born_y[NBDRIVER_ROUTE_SLOTS];
+	struct nbdriver_route_override overrides[4];
 	struct nbdriver_route_contact sent[NBDRIVER_ROUTE_SLOTS];
 	int slot;
 	unsigned int sent_keys;
@@ -80,6 +91,8 @@ static void nbdriver_route_seed(struct nbdriver_touch_route *route,
 		route->identity[i] = contacts[i].value[0];
 		route->owner[i] = NBDRIVER_ROUTE_SYSTEM;
 		route->sent[i] = contacts[i];
+		route->born_x[i] = contacts[i].value[1];
+		route->born_y[i] = contacts[i].value[2];
 	}
 	route->slot = slot;
 	route->sent_keys = keys;
@@ -137,6 +150,8 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 {
 	unsigned int i, j, n = 0, live = 0;
 	int primary = -1;
+	bool fallback_down[4] = {false};
+	unsigned int route_index;
 	/* Caller proves count <= INPUT_MAX and slots <= ROUTE_SLOTS. Each slot
 	 * adds at most SLOT + UP + fourteen axes; keys + legacy axes + SYN fit. */
 	for (i = 0; i < count; ++i) {
@@ -159,12 +174,49 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		int id = c->value[0];
 		if (route->identity[i] != id) {
 			route->identity[i] = id;
+			route->born_x[i] = c->value[1];
+			route->born_y[i] = c->value[2];
 			route->contact_epoch[i] = route->epoch;
 			route->owner[i] = id >= 0 && i < physical_slots && capture &&
 				nbdriver_route_inside(route, c->value[1], c->value[2]) ?
 				NBDRIVER_ROUTE_UI : NBDRIVER_ROUTE_SYSTEM;
 		}
-		if (id >= 0 && (i >= physical_slots || route->owner[i] == NBDRIVER_ROUTE_SYSTEM)) {
+	}
+	for (route_index = 0; route_index < 4; ++route_index) {
+        struct nbdriver_route_override *o = &route->overrides[route_index];
+        const struct nbdriver_touch_capture_rect *r = &o->region;
+        int selected = o->slot;
+        bool was_physical = selected >= 0;
+        if (!o->active) continue;
+        if (selected < 0 || selected >= (int)physical_slots ||
+            contacts[selected].value[0] != o->id || route->owner[selected] != NBDRIVER_ROUTE_SYSTEM)
+            selected = -1;
+        if (selected < 0) {
+            for (i = 0; i < physical_slots; ++i) {
+                bool taken = false;
+                unsigned int k;
+                for (k = 0; k < 4; ++k)
+                    if (k != route_index && route->overrides[k].active &&
+                        route->overrides[k].slot == (int)i &&
+                        route->overrides[k].id == contacts[i].value[0]) taken = true;
+                if (taken || contacts[i].value[0] < 0 || route->owner[i] != NBDRIVER_ROUTE_SYSTEM ||
+                    route->born_x[i] < r->left || route->born_x[i] >= r->right ||
+                    route->born_y[i] < r->top || route->born_y[i] >= r->bottom) continue;
+                selected = (int)i;break;
+            }
+        }
+        o->slot = selected;o->id = selected >= 0 ? contacts[selected].value[0] : -1;
+        fallback_down[route_index] = !o->physical_only && was_physical && selected < 0;
+    }
+	for (i = 0; i < slots; ++i) {
+		int id = contacts[i].value[0];
+		bool replaced = false;
+        for (route_index = 0; route_index < 4; ++route_index) {
+            const struct nbdriver_route_override *o = &route->overrides[route_index];
+            if (o->active && (o->physical_only || o->slot >= 0) &&
+                i == physical_slots + o->virtual_slot) replaced = true;
+        }
+		if (!replaced && id >= 0 && (i >= physical_slots || route->owner[i] == NBDRIVER_ROUTE_SYSTEM)) {
 			++live;
 			if (primary < 0)
 				primary = (int)i;
@@ -183,10 +235,22 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 	}
 	for (i = 0; i < slots; ++i) {
 		const struct nbdriver_route_contact *c = &contacts[i];
+		struct nbdriver_route_contact overridden;
 		struct nbdriver_route_contact *old = &route->sent[i];
 		int id = c->value[0];
 		bool visible = id >= 0 && (i >= physical_slots ||
 			route->owner[i] == NBDRIVER_ROUTE_SYSTEM);
+        for (route_index = 0; route_index < 4; ++route_index) {
+            const struct nbdriver_route_override *o = &route->overrides[route_index];
+            if (!o->active) continue;
+            if ((o->physical_only || o->slot >= 0) && i == physical_slots + o->virtual_slot) visible = false;
+            if (o->slot >= 0 && i == (unsigned int)o->slot) {
+                overridden = *c;overridden.value[1] = o->x;overridden.value[2] = o->y;c = &overridden;
+            }
+            if (fallback_down[route_index] && i == physical_slots + o->virtual_slot) {
+                overridden = *c;overridden.value[1] = o->anchor_x;overridden.value[2] = o->anchor_y;c = &overridden;
+            }
+        }
 		if (old->value[0] >= 0 && (!visible || old->value[0] != id)) {
 			if (route->slot != (int)i) {
 				nbdriver_route_emit(route, &n, EV_ABS, ABS_MT_SLOT, i);
@@ -214,7 +278,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		static const unsigned short codes[] = {ABS_X, ABS_Y, ABS_PRESSURE, ABS_TOOL_WIDTH};
 		static const unsigned int attributes[] = {1, 2, 3, 6};
 		for (j = 0; j < 4; ++j) {
-			int value = contacts[primary].value[attributes[j]];
+			int value = route->sent[primary].value[attributes[j]];
 			if ((legacy & (1U << j)) && value != route->sent_legacy[j]) {
 				nbdriver_route_emit(route, &n, EV_ABS, codes[j], value);
 				route->sent_legacy[j] = value;
