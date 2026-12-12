@@ -44,7 +44,7 @@ struct nbdriver_touch_route {
 	int override_slot, override_id, override_x, override_y;
 	int override_anchor_x, override_anchor_y;
 	struct nbdriver_touch_capture_rect override_region;
-    bool release_aim, release_done;
+    bool release_aim, release_done, release_passthrough;
     int release_x, release_y;
     unsigned long long release_expires_ns, now_ns;
     unsigned int release_frames;
@@ -257,7 +257,7 @@ static unsigned int nbdriver_route_frame(struct nbdriver_touch_route *route,
 		if (route->override_active && (route->override_slot >= 0 || route->release_aim)) {
 			if (i == physical_slots + route->override_virtual)
 				visible = false;
-			if (i == (unsigned int)route->override_slot) {
+			if (i == (unsigned int)route->override_slot && !route->release_passthrough) {
 				overridden = *c;
 				overridden.value[1] = route->override_x;
 				overridden.value[2] = route->override_y;

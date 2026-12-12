@@ -889,7 +889,8 @@ static int nbdriver_touch_release_aim_locked(struct file *owner,
     unsigned long flags;
     int x, y;
     if (!request->reserved[0]) return 0;
-    if (request->reserved[0] != NBDRIVER_TOUCH_RELEASE_AIM ||
+    if (!(request->reserved[0] & NBDRIVER_TOUCH_RELEASE_AIM) ||
+        (request->reserved[0] & ~(NBDRIVER_TOUCH_RELEASE_AIM | NBDRIVER_TOUCH_RELEASE_PASSTHROUGH)) ||
         !nbdriver_touch_virtual.initialized || nbdriver_touch_virtual.owner != owner ||
         request->slot >= nbdriver_touch_virtual.virtual_slots) return -EINVAL;
     x = nbdriver_touch_virtual_coordinate(request->reserved[1] & 0xffffU,
@@ -904,6 +905,7 @@ static int nbdriver_touch_release_aim_locked(struct file *owner,
         return -ENOENT;
     }
     nbdriver_capture_route.release_aim = true;
+    nbdriver_capture_route.release_passthrough = !!(request->reserved[0] & NBDRIVER_TOUCH_RELEASE_PASSTHROUGH);
     nbdriver_capture_route.release_x = x;
     nbdriver_capture_route.release_y = y;
     nbdriver_capture_route.release_expires_ns = ktime_get_ns() + 150000000ULL;
@@ -981,6 +983,7 @@ static int nbdriver_touch_override_locked(struct file *owner,
 	}
 	nbdriver_capture_route.override_region = region;
     nbdriver_capture_route.release_aim = false;
+    nbdriver_capture_route.release_passthrough = false;
     nbdriver_capture_route.release_done = false;
 	nbdriver_capture_route.override_virtual = request->slot;
 	nbdriver_capture_route.override_slot = -1;
@@ -1017,7 +1020,7 @@ static long nbdriver_touch_virtual_ioctl(struct file *owner,
 	mutex_lock(&nbdriver_touch_virtual_lock);
 	if (request.operation == NBDRIVER_TOUCH_VIRTUAL_QUERY) {
 		request.reserved[0] = nbdriver_capture_registered && nbdriver_capture_pass_values ?
-			(NBDRIVER_TOUCH_CAP_OVERRIDE | NBDRIVER_TOUCH_CAP_RELEASE_AIM) : 0;
+			(NBDRIVER_TOUCH_CAP_OVERRIDE | NBDRIVER_TOUCH_CAP_RELEASE_AIM | NBDRIVER_TOUCH_CAP_RELEASE_PASSTHROUGH) : 0;
 		ret = 0;
     } else if (request.operation == NBDRIVER_TOUCH_VIRTUAL_OVERRIDE) {
         ret = nbdriver_touch_override_locked(owner, &request);
