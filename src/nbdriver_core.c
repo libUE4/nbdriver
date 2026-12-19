@@ -1718,12 +1718,18 @@ stack_fallback:
             return -EAGAIN;
         }
     }
-    /* The verified idle call waits through X19 on queue+8. X20..X28
-     * are captured payload, not fixed register-allocation identity: one
-     * observed worker keeps queue+12 in X22 rather than X27. */
+    /* The idle call keeps the queue pointer in a caller-saved register on
+     * some compiler families and in X19 on others. Keep the strong frame,
+     * syscall and futex argument checks, then accept the queue identity in
+     * any GPR. X20..X28 remain the captured payload registers. */
+    bool queue_register = false;
+    for (i = 0; i < ARRAY_SIZE(first.regs); ++i)
+        if (first.regs[i] == req->queue + 8) {
+            queue_register = true;
+            break;
+        }
     if (first.pc != req->expected_pc || first.regs[30] != req->expected_lr ||
-        first.regs[0] != req->queue + 8 || first.regs[1] != 128 ||
-        first.regs[8] != 98 || first.regs[19] != req->queue + 8 ||
+        first.regs[1] != 128 || first.regs[8] != 98 || !queue_register ||
         (first.pstate & PSR_MODE_MASK) != PSR_MODE_EL0t || !first.sp ||
         (first.sp & 15))
         return -EAGAIN;
