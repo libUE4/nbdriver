@@ -50,8 +50,10 @@ struct nbdriver_udp_capture {
     spinlock_t ring_lock;
     struct nbdriver_udp_packet *pool, *stage;
     struct nbdriver_udp_packet * __percpu *scratch;
-    struct nbdriver_udp_packet *ring[NBDRIVER_UDP_RING_SIZE];
+    struct nbdriver_udp_packet **ring;
     struct nbdriver_udp_packet *read_slots[NBDRIVER_UDP_READ_MAX];
+    u32 stage_capacity;
+    u32 ring_capacity;
     u32 head, tail, count, pending;
     u64 captured, overflow, truncated, malformed;
 };
@@ -62,6 +64,19 @@ static struct nbdriver_udp_capture *udp_active;
 static struct kprobe udp_probe;
 static bool udp_available;
 static u64 udp_generation;
+
+/* The ABI exposes a maximum ring size, not a requirement to reserve it for
+ * every session. Low-memory devices otherwise fail UDP_START before capture
+ * begins because 4096 full packet slots are allocated at once. */
+#define NBDRIVER_UDP_RING_START_SIZE 32U
+#define NBDRIVER_UDP_RING_MIN_SIZE 8U
+
+static unsigned int udp_ring_next_capacity(unsigned int capacity)
+{
+    if (capacity > NBDRIVER_UDP_RING_MIN_SIZE)
+        return max_t(unsigned int, NBDRIVER_UDP_RING_MIN_SIZE, capacity / 2U);
+    return 0U;
+}
 
 static bool udp_target_live(const struct nbdriver_udp_capture *capture)
 {
@@ -156,9 +171,9 @@ static int udp_receive_pre(struct kprobe *probe, struct pt_regs *regs)
         return 0;
     }
     notify = !capture->count;
-    if (capture->count == NBDRIVER_UDP_RING_SIZE) {
+    if (capture->count == capture->ring_capacity) {
         ++capture->overflow;
-        capture->tail = (capture->tail + 1) % NBDRIVER_UDP_RING_SIZE;
+        capture->tail = (capture->tail + 1) % capture->ring_capacity;
         --capture->count;
     }
     packet->sequence = ++capture->captured;
@@ -166,7 +181,7 @@ static int udp_receive_pre(struct kprobe *probe, struct pt_regs *regs)
         ++capture->truncated;
     *scratch = capture->ring[capture->head];
     capture->ring[capture->head] = packet;
-    capture->head = (capture->head + 1) % NBDRIVER_UDP_RING_SIZE;
+    capture->head = (capture->head + 1) % capture->ring_capacity;
     ++capture->count;
     spin_unlock_irqrestore(&capture->ring_lock, flags);
     if (notify)
@@ -181,6 +196,7 @@ static void udp_capture_free(struct nbdriver_udp_capture *capture)
     if (!capture)
         return;
     free_percpu(capture->scratch);
+    kfree(capture->ring);
     kvfree(capture->stage);
     kvfree(capture->pool);
     if (capture->mm)
@@ -243,15 +259,31 @@ static struct nbdriver_udp_capture *udp_capture_alloc(
     capture->uid = task_uid(capture->target);
     capture->min_payload = request->min_payload ? request->min_payload : 16;
     capture->max_payload = request->max_payload ? request->max_payload : NBDRIVER_UDP_MAX_PAYLOAD;
-    capture->pool = kvcalloc(NBDRIVER_UDP_RING_SIZE + NBDRIVER_UDP_READ_MAX +
-                             num_possible_cpus(), sizeof(*capture->pool), GFP_KERNEL);
-    capture->stage = kvcalloc(NBDRIVER_UDP_READ_MAX, sizeof(*capture->stage), GFP_KERNEL);
     capture->scratch = alloc_percpu(struct nbdriver_udp_packet *);
     ret = -ENOMEM;
-    if (!capture->pool || !capture->stage || !capture->scratch)
+    if (!capture->scratch)
+        goto fail;
+    /* Start from a bounded footprint; probing the 4096-slot maximum first
+     * causes repeated large allocations on constrained devices before the
+     * smaller fallback can succeed. Grow is intentionally left to later ABI
+     * sessions so START has predictable low memory cost. */
+    for (capture->ring_capacity = NBDRIVER_UDP_RING_START_SIZE;
+         capture->ring_capacity >= NBDRIVER_UDP_RING_MIN_SIZE;
+         capture->ring_capacity = udp_ring_next_capacity(capture->ring_capacity)) {
+        capture->ring = kcalloc(capture->ring_capacity, sizeof(*capture->ring), GFP_KERNEL);
+        if (!capture->ring)
+            continue;
+        capture->pool = kvcalloc(capture->ring_capacity + NBDRIVER_UDP_READ_MAX +
+                                 num_possible_cpus(), sizeof(*capture->pool), GFP_KERNEL);
+        if (capture->pool)
+            break;
+        kfree(capture->ring);
+        capture->ring = NULL;
+    }
+    if (!capture->ring || !capture->pool)
         goto fail;
     used = 0;
-    for (i = 0; i < NBDRIVER_UDP_RING_SIZE; ++i)
+    for (i = 0; i < capture->ring_capacity; ++i)
         capture->ring[i] = &capture->pool[used++];
     for (i = 0; i < NBDRIVER_UDP_READ_MAX; ++i)
         capture->read_slots[i] = &capture->pool[used++];
@@ -309,7 +341,7 @@ static long udp_start(struct file *owner, unsigned long argument)
     }
     nbd_info("stage=udp_start pid=%d uid=%u generation=%llu min=%u max=%u ring=%u\n",
         capture->pid, __kuid_val(capture->uid), capture->generation,
-        minimum, maximum, NBDRIVER_UDP_RING_SIZE);
+        minimum, maximum, capture->ring_capacity);
 unlock:
     mutex_unlock(&udp_control_lock);
     return ret;
@@ -348,7 +380,8 @@ static long udp_read(struct file *owner, unsigned long argument)
     struct nbdriver_udp_read_request request;
     struct nbdriver_udp_capture *capture;
     unsigned long flags;
-    u32 i, count = 0;
+    u32 i, count = 0, capacity;
+    struct nbdriver_udp_packet *stage;
     long ret = 0;
 
     if (!argument || copy_from_user(&request, (void __user *)argument, sizeof(request)))
@@ -363,13 +396,34 @@ static long udp_read(struct file *owner, unsigned long argument)
     if (capture->owner != owner) { ret = -EPERM; goto unlock; }
     if (request.generation != capture->generation) { ret = -ESTALE; goto reply; }
     if (!udp_target_live(capture)) { ret = -ESRCH; goto reply; }
+    /* Allocate the usercopy staging area on demand. Low-memory devices can
+     * still start capture and drain one packet at a time. Grow opportunistically
+     * when the requested batch fits; a failed growth falls back to the current
+     * smaller capacity instead of turning a readable stream into ENOMEM. */
+    if (!capture->stage_capacity) {
+        stage = kvcalloc(1, sizeof(*stage), GFP_KERNEL | __GFP_NOWARN);
+        if (stage) {
+            capture->stage = stage;
+            capture->stage_capacity = 1;
+        }
+    }
+    if (!capture->pending && request.capacity > capture->stage_capacity) {
+        stage = kvcalloc(request.capacity, sizeof(*stage), GFP_KERNEL | __GFP_NOWARN);
+        if (stage) {
+            kvfree(capture->stage);
+            capture->stage = stage;
+            capture->stage_capacity = request.capacity;
+        }
+    }
+    capacity = min_t(u32, request.capacity, capture->stage_capacity);
+    if (!capacity) { ret = -ENOMEM; goto reply; }
     if (!capture->pending) {
         spin_lock_irqsave(&capture->ring_lock, flags);
-        while (count < request.capacity && capture->count) {
+        while (count < capacity && capture->count) {
             struct nbdriver_udp_packet *packet = capture->ring[capture->tail];
             capture->ring[capture->tail] = capture->read_slots[count];
             capture->read_slots[count++] = packet;
-            capture->tail = (capture->tail + 1) % NBDRIVER_UDP_RING_SIZE;
+            capture->tail = (capture->tail + 1) % capture->ring_capacity;
             --capture->count;
         }
         spin_unlock_irqrestore(&capture->ring_lock, flags);
@@ -382,7 +436,7 @@ static long udp_read(struct file *owner, unsigned long argument)
         }
         capture->pending = count;
     }
-    count = min_t(u32, capture->pending, request.capacity);
+    count = min_t(u32, capture->pending, capacity);
     if (count && copy_to_user((void __user *)(unsigned long)request.packets,
                               capture->stage, count * sizeof(*capture->stage))) {
         ret = -EFAULT; goto reply;
