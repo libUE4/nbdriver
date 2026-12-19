@@ -1658,6 +1658,7 @@ static int query_worker_saved(struct task_struct *task, void *argument)
     unsigned int state;
     unsigned int i;
     int ret = 0;
+    bool queue_register = false;
 
     if (task == current || !pid_alive(task) ||
         (READ_ONCE(task->flags) & PF_EXITING))
@@ -1722,7 +1723,6 @@ stack_fallback:
      * some compiler families and in X19 on others. Keep the strong frame,
      * syscall and futex argument checks, then accept the queue identity in
      * any GPR. X20..X28 remain the captured payload registers. */
-    bool queue_register = false;
     for (i = 0; i < ARRAY_SIZE(first.regs); ++i)
         if (first.regs[i] == req->queue + 8) {
             queue_register = true;
