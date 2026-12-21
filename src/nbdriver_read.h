@@ -32,6 +32,8 @@ int nbdriver_read_mm_locked(struct mm_struct *mm,
 int nbdriver_read_init(void);
 void nbdriver_read_exit(void);
 long nbdriver_read_ioctl(unsigned long argument);
+long nbdriver_read_virtual_ioctl(unsigned long argument);
+bool nbdriver_read_virtual_ready(void);
 struct nbdriver_write_request;
 /* Internal owned-data restoration; same identity and writable-VMA checks. */
 int nbdriver_write_target_bytes(struct nbdriver_write_request *, const u8 *);
