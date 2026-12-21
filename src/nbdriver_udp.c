@@ -373,9 +373,9 @@ static long udp_start(struct file *owner, unsigned long argument)
     ret = register_kprobe(&udp_probe);
     if (ret) {
         WRITE_ONCE(udp_active, NULL);
-        udp_capture_free(capture);
         nbd_warn("stage=udp_start reason=register_probe error=%ld ring=%u read_batch=%u\n",
             ret, capture->ring_capacity, capture->read_capacity);
+        udp_capture_free(capture);
         goto unlock;
     }
     smp_store_release(&capture->enabled, true);
