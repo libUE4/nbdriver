@@ -251,8 +251,6 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 		return nbdriver_readv_ioctl(argument);
 	case NBDRIVER_IOC_READ_PROCESS:
 		return nbdriver_read_ioctl(argument);
-	case NBDRIVER_IOC_READ_PROCESS_V2:
-		return nbdriver_read_virtual_ioctl(argument);
 	case NBDRIVER_IOC_WRITE_PROCESS:
 		return nbdriver_write_ioctl(argument);
 	case NBDRIVER_IOC_TOUCH_CAPTURE:
@@ -264,7 +262,6 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 			.version = NBDRIVER_ABI_VERSION,
 			.size = sizeof(info),
 			.features = NBDRIVER_FEATURE_READ_PROCESS |
-				(nbdriver_read_virtual_ready() ? NBDRIVER_FEATURE_READ_PROCESS_V2 : 0) |
 				NBDRIVER_FEATURE_WRITE_PROCESS |
 				NBDRIVER_FEATURE_READV | nbdriver_query_features() |
 				 nbdriver_metadata_features() |
@@ -412,11 +409,6 @@ void nbdriver_comm_exit(void)
 #include "nbdriver_walk.h"
 
 static __typeof__(&mm_access) nbdriver_mm_access;
-/* access_process_vm is the virtual-address path used by interface 2. Keep it
- * dynamically resolved because Android kernels differ in export visibility. */
-typedef int (*nbdriver_access_process_vm_fn_t)(struct task_struct *,
-		unsigned long, void *, int, unsigned int);
-static nbdriver_access_process_vm_fn_t nbdriver_access_process_vm;
 typedef __typeof__(&fixup_user_fault) nbdriver_fixup_user_fault_fn_t;
 static nbdriver_fixup_user_fault_fn_t nbdriver_fixup_user_fault;
 static unsigned long *nbdriver_zero_pfn;
@@ -438,31 +430,29 @@ struct mm_struct *nbdriver_access_mm(struct task_struct *task)
 	return nbdriver_access_mm_mode(task, false);
 }
 
-static noinline int NBDRIVER_NO_CFI
-nbdriver_access_process_vm_call(struct task_struct *task, unsigned long address,
-		void *buffer, int length, unsigned int gup_flags)
-{
-	nbdriver_access_process_vm_fn_t fn = READ_ONCE(nbdriver_access_process_vm);
-
-	if (!fn)
-		return -ENOSYS;
-	return fn(task, address, buffer, length, gup_flags);
-}
-
 /* fixup_user_fault may drop mmap_lock; callers must look up the VMA again. */
 static noinline int NBDRIVER_NO_CFI
-nbdriver_fault_in_page(struct mm_struct *mm, unsigned long address)
+nbdriver_fault_in_page(struct mm_struct *mm, unsigned long address,
+		       bool *lock_dropped)
 {
 	nbdriver_fixup_user_fault_fn_t fn =
 		READ_ONCE(nbdriver_fixup_user_fault);
 	unsigned int flags = 0;
 	bool unlocked = false;
 
+	if (lock_dropped)
+		*lock_dropped = false;
+
 	if (!fn)
 		return -ENOSYS;
 	if (mm != current->mm)
 		flags |= FAULT_FLAG_REMOTE;
-	return fn(mm, address, flags, &unlocked);
+	{
+		int ret = fn(mm, address, flags, &unlocked);
+		if (lock_dropped)
+			*lock_dropped = unlocked;
+		return ret;
+	}
 }
 
 static noinline void NBDRIVER_NO_CFI
@@ -477,18 +467,14 @@ int nbdriver_read_init(void)
 {
 	nbdriver_mm_access = (__typeof__(nbdriver_mm_access))
 		nbdriver_ksym_lookup("mm_access");
-	nbdriver_access_process_vm =
-		(nbdriver_access_process_vm_fn_t)
-		nbdriver_ksym_lookup_optional("access_process_vm");
 	nbdriver_fixup_user_fault =
 		(nbdriver_fixup_user_fault_fn_t)
 		nbdriver_ksym_lookup("fixup_user_fault");
 	nbdriver_zero_pfn =
 		(unsigned long *)nbdriver_ksym_lookup("zero_pfn");
-	nbd_info("stage=read_init fault_in=%s zero_page=%s virtual_v2=%s\n",
+	nbd_info("stage=read_init fault_in=%s zero_page=%s\n",
 		nbdriver_fixup_user_fault ? "ready" : "unavailable",
-		nbdriver_zero_pfn ? "ready" : "unavailable",
-	nbdriver_access_process_vm ? "ready" : "unavailable");
+		nbdriver_zero_pfn ? "ready" : "unavailable");
 	nbdriver_copy_to_user_page = (__typeof__(nbdriver_copy_to_user_page))
 		nbdriver_ksym_lookup("copy_to_user_page");
 	nbd_info("stage=read_init executable_write=%s\n",
@@ -509,7 +495,6 @@ bool nbdriver_read_fault_in_ready(void)
 void nbdriver_read_exit(void)
 {
 	nbdriver_zero_pfn = NULL;
-	nbdriver_access_process_vm = NULL;
 	nbdriver_fixup_user_fault = NULL;
 	nbdriver_copy_to_user_page = NULL;
 	nbdriver_mm_access = NULL;
@@ -561,8 +546,12 @@ retry_vma:
 					     zero_pfn ? READ_ONCE(*zero_pfn) : 0, &page);
 		/* A GPU/device VMA must never fault new pages in on this path. */
 		if (ret == -ENODATA && !mapped_ram && fault_in && !fault_attempted) {
+			bool lock_dropped = false;
+
 			fault_attempted = true;
-			ret = nbdriver_fault_in_page(mm, at);
+			ret = nbdriver_fault_in_page(mm, at, &lock_dropped);
+			if (lock_dropped)
+				mmap_read_lock(mm);
 			if (!ret)
 				goto retry_vma;
 		}
@@ -752,102 +741,6 @@ int nbdriver_write_target_bytes(struct nbdriver_write_request *request,
 	mmput(mm);
 put_task:
 	put_task_struct(task);
-	return ret;
-}
-
-bool nbdriver_read_virtual_ready(void)
-{
-	return READ_ONCE(nbdriver_access_process_vm) != NULL;
-}
-
-/* Interface 2: read the target's virtual address space through the kernel's
- * access_process_vm helper. This deliberately leaves the legacy page-walk
- * READ_PROCESS implementation untouched. */
-long nbdriver_read_virtual_ioctl(unsigned long argument)
-{
-	struct nbdriver_read_request request;
-	struct pid *pid;
-	struct task_struct *task;
-	struct mm_struct *checked_mm;
-	void __user *destination;
-	u8 *bytes;
-	u32 available = 0;
-	u64 start_ns;
-	unsigned long not_copied;
-	int ret = 0;
-
-	if (!nbdriver_access_process_vm)
-		return -EOPNOTSUPP;
-	if (!nbdriver_sf_read_caller() && !capable(CAP_SYS_PTRACE))
-		return -EPERM;
-	if (copy_from_user(&request, (void __user *)argument, sizeof(request)))
-		return -EFAULT;
-	if (request.pid <= 0 || !request.size || request.size > NBDRIVER_READ_MAX ||
-	    !request.buffer || request.copied || request.error || request.failed_address)
-		return -EINVAL;
-	if (!request.address ||
-	    request.size > ULONG_MAX - (unsigned long)request.address)
-		return -EINVAL;
-	destination = u64_to_user_ptr(request.buffer);
-	if (!access_ok(destination, request.size))
-		return -EFAULT;
-
-	pid = find_get_pid(request.pid);
-	if (!pid)
-		return -ESRCH;
-	task = get_pid_task(pid, PIDTYPE_TGID);
-	put_pid(pid);
-	if (!task)
-		return -ESRCH;
-	start_ns = READ_ONCE(task->start_boottime);
-	if (request.expected_start_ns && request.expected_start_ns != start_ns) {
-		ret = -ESTALE;
-		goto put_task_virtual;
-	}
-	request.expected_start_ns = start_ns;
-	/* Enforce the same ptrace/LSM access check as existing reads before using
-	 * access_process_vm, which itself only performs the virtual copy. */
-	checked_mm = nbdriver_access_mm(task);
-	if (IS_ERR(checked_mm)) {
-		ret = PTR_ERR(checked_mm);
-		goto put_task_virtual;
-	}
-	if (!checked_mm) {
-		ret = -ESRCH;
-		goto put_task_virtual;
-	}
-	mmput(checked_mm);
-
-	bytes = kvmalloc(request.size, GFP_KERNEL);
-	if (!bytes) {
-		ret = -ENOMEM;
-		goto put_task_virtual;
-	}
-	while (available < request.size) {
-		int copied = nbdriver_access_process_vm_call(task,
-			(unsigned long)request.address + available,
-			bytes + available, request.size - available, FOLL_FORCE);
-		if (copied <= 0) {
-			ret = -EFAULT;
-			break;
-		}
-		available += copied;
-	}
-	request.copied = available;
-	if (available) {
-		not_copied = copy_to_user(destination, bytes, available);
-		if (not_copied) {
-			request.copied = available - not_copied;
-			ret = -EFAULT;
-		}
-	}
-	request.error = ret;
-	request.failed_address = ret ? request.address + request.copied : 0;
-	kvfree(bytes);
-put_task_virtual:
-	put_task_struct(task);
-	if (copy_to_user((void __user *)argument, &request, sizeof(request)))
-		return -EFAULT;
 	return ret;
 }
 

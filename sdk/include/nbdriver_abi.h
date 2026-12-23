@@ -68,7 +68,6 @@ static inline unsigned int nbdriver_install_candidate(unsigned int index)
 #define NBDRIVER_FEATURE_SF_GROUPS      (1U << 22)
 #define NBDRIVER_FEATURE_TOUCH_CAPTURE (1U << 23)
 #define NBDRIVER_FEATURE_TOUCH_VIRTUAL (1U << 24)
-#define NBDRIVER_FEATURE_READ_PROCESS_V2 (1U << 25) /* virtual access_process_vm read */
 #define NBDRIVER_FEATURE_TOUCH          (1U << 31)
 #define NBDRIVER_READ_MAX (64U * 1024U)
 #define NBDRIVER_WRITE_MAX (64U * 1024U)
@@ -143,8 +142,6 @@ struct nbdriver_runtime_control {
 	_IOR(NBDRIVER_IOC_MAGIC, 0x00, struct nbdriver_abi_info)
 #define NBDRIVER_IOC_READ_PROCESS \
 	_IOWR(NBDRIVER_IOC_MAGIC, 0x01, struct nbdriver_read_request)
-#define NBDRIVER_IOC_READ_PROCESS_V2 \
-	_IOWR(NBDRIVER_IOC_MAGIC, 0x03, struct nbdriver_read_request)
 #define NBDRIVER_IOC_WRITE_PROCESS \
 	_IOWR(NBDRIVER_IOC_MAGIC, 0x02, struct nbdriver_write_request)
 #define NBDRIVER_IOC_RUNTIME_STATUS \

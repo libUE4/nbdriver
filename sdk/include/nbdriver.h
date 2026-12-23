@@ -78,7 +78,6 @@ static inline unsigned int nbdriver_install_candidate(unsigned int index)
 #define NBDRIVER_FEATURE_SF_GROUPS      (1U << 22)
 #define NBDRIVER_FEATURE_TOUCH_CAPTURE (1U << 23)
 #define NBDRIVER_FEATURE_TOUCH_VIRTUAL (1U << 24)
-#define NBDRIVER_FEATURE_READ_PROCESS_V2 (1U << 25) /* virtual access_process_vm read */
 #define NBDRIVER_FEATURE_TOUCH          (1U << 31)
 #define NBDRIVER_READ_MAX (64U * 1024U)
 #define NBDRIVER_WRITE_MAX (64U * 1024U)
@@ -153,8 +152,6 @@ struct nbdriver_runtime_control {
 	_IOR(NBDRIVER_IOC_MAGIC, 0x00, struct nbdriver_abi_info)
 #define NBDRIVER_IOC_READ_PROCESS \
 	_IOWR(NBDRIVER_IOC_MAGIC, 0x01, struct nbdriver_read_request)
-#define NBDRIVER_IOC_READ_PROCESS_V2 \
-	_IOWR(NBDRIVER_IOC_MAGIC, 0x03, struct nbdriver_read_request)
 #define NBDRIVER_IOC_WRITE_PROCESS \
 	_IOWR(NBDRIVER_IOC_MAGIC, 0x02, struct nbdriver_write_request)
 #define NBDRIVER_IOC_RUNTIME_STATUS \
@@ -1068,21 +1065,6 @@ static inline int nbdriver_read_process(int fd, struct nbdriver_read_request *re
 	return ioctl(fd, NBDRIVER_IOC_READ_PROCESS, request);
 }
 
-/* Interface 2: virtual-address read through the target task.
- * This is deliberately separate from legacy READ_PROCESS and READV. */
-static inline int nbdriver_read_process_virtual(int fd, struct nbdriver_read_request *request)
-{
-	if (fd < 0 || !request) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	request->copied = 0;
-	request->error = 0;
-	request->failed_address = 0;
-	return ioctl(fd, NBDRIVER_IOC_READ_PROCESS_V2, request);
-}
-
 static inline int nbdriver_write_process(int fd, struct nbdriver_write_request *request)
 {
 	if (fd < 0 || !request) {
@@ -1100,24 +1082,6 @@ static inline int nbdriver_write_process(int fd, struct nbdriver_write_request *
  * 单次最多 64 KiB；失败时可能已经读写部分数据，不会自动重试或清零。
  * 需要 copied/error/failed_address 或 PID 身份校验时，使用上面的请求接口。
  */
-static inline int nbdriver_read_process_virtual_memory(int fd, int pid,
-						       nbdriver_u64 address,
-						       void *buffer, size_t size)
-{
-	struct nbdriver_read_request request;
-
-	if (fd < 0 || pid <= 0 || !buffer || !size || size > NBDRIVER_READ_MAX) {
-		errno = EINVAL;
-		return -1;
-	}
-	memset(&request, 0, sizeof(request));
-	request.pid = pid;
-	request.size = (nbdriver_u32)size;
-	request.address = address;
-	request.buffer = (nbdriver_u64)(uintptr_t)buffer;
-	return nbdriver_read_process_virtual(fd, &request);
-}
-
 static inline int nbdriver_read_process_memory(int fd, int pid,
 					       nbdriver_u64 address,
 					       void *buffer, size_t size)
