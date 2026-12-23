@@ -430,29 +430,22 @@ struct mm_struct *nbdriver_access_mm(struct task_struct *task)
 	return nbdriver_access_mm_mode(task, false);
 }
 
-/* fixup_user_fault may drop mmap_lock; callers must look up the VMA again. */
+/* fixup_user_fault always returns with mmap_lock held. Its unlocked output
+ * records a temporary drop during retry, not the lock state on return. Never
+ * acquire another read lock here; callers must still look up the VMA again. */
 static noinline int NBDRIVER_NO_CFI
-nbdriver_fault_in_page(struct mm_struct *mm, unsigned long address,
-		       bool *lock_dropped)
+nbdriver_fault_in_page(struct mm_struct *mm, unsigned long address)
 {
 	nbdriver_fixup_user_fault_fn_t fn =
 		READ_ONCE(nbdriver_fixup_user_fault);
 	unsigned int flags = 0;
 	bool unlocked = false;
 
-	if (lock_dropped)
-		*lock_dropped = false;
-
 	if (!fn)
 		return -ENOSYS;
 	if (mm != current->mm)
 		flags |= FAULT_FLAG_REMOTE;
-	{
-		int ret = fn(mm, address, flags, &unlocked);
-		if (lock_dropped)
-			*lock_dropped = unlocked;
-		return ret;
-	}
+	return fn(mm, address, flags, &unlocked);
 }
 
 static noinline void NBDRIVER_NO_CFI
@@ -546,12 +539,8 @@ retry_vma:
 					     zero_pfn ? READ_ONCE(*zero_pfn) : 0, &page);
 		/* A GPU/device VMA must never fault new pages in on this path. */
 		if (ret == -ENODATA && !mapped_ram && fault_in && !fault_attempted) {
-			bool lock_dropped = false;
-
 			fault_attempted = true;
-			ret = nbdriver_fault_in_page(mm, at, &lock_dropped);
-			if (lock_dropped)
-				mmap_read_lock(mm);
+			ret = nbdriver_fault_in_page(mm, at);
 			if (!ret)
 				goto retry_vma;
 		}
