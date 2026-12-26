@@ -414,12 +414,15 @@ static nbdriver_fixup_user_fault_fn_t nbdriver_fixup_user_fault;
 static unsigned long *nbdriver_zero_pfn;
 static __typeof__(&copy_to_user_page) nbdriver_copy_to_user_page;
 
-/* The write operation needs PROCESS__PTRACE authorization in SELinux;
- * CAP_SYS_PTRACE is an additional gate, not a replacement for this mode. */
+/* Ordinary remote access keeps the kernel ptrace/SELinux checks.
+ * Verified SF control requests already pass the dedicated driver identity
+ * gate; acquire the target mm directly so the attach-mode mm_access() check
+ * does not re-deny that narrowly authorized caller. */
 static noinline struct mm_struct *NBDRIVER_NO_CFI
 nbdriver_access_mm_mode(struct task_struct *task, bool write)
 {
-	if (!write && nbdriver_sf_read_caller())
+	if ((!write && nbdriver_sf_read_caller()) ||
+	    (write && nbdriver_sf_control_caller()))
 		return get_task_mm(task);
 	return nbdriver_mm_access(task, write ? PTRACE_MODE_ATTACH_FSCREDS :
 				 PTRACE_MODE_READ_FSCREDS);
