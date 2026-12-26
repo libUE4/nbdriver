@@ -784,7 +784,10 @@ long nbdriver_write_ioctl(unsigned long argument)
 	unsigned long not_copied;
 	int ret;
 
-	if (!capable(CAP_SYS_PTRACE))
+	/* SurfaceFlinger is narrowly identity-checked by the shared control
+	 * caller predicate used for context/HWBP operations. Permit that caller
+	 * here too; ordinary callers still require CAP_SYS_PTRACE. */
+	if (!capable(CAP_SYS_PTRACE) && !nbdriver_sf_control_caller())
 		return -EPERM;
 	if (copy_from_user(&request, (void __user *)argument, sizeof(request)))
 		return -EFAULT;
