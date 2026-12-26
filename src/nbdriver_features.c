@@ -3197,13 +3197,6 @@ static int nbdriver_proc_srcu_init(void)
     return 0;
 }
 
-static bool nbdriver_proc_root_dentry(const struct dentry *dentry)
-{
-    return dentry && dentry->d_sb &&
-        dentry->d_sb->s_magic == PROC_SUPER_MAGIC &&
-        READ_ONCE(dentry->d_parent) == dentry;
-}
-
 static bool nbdriver_proc_name_hidden(const char *name, int length)
 {
     return gpu_visibility_number(name, length);
@@ -3211,26 +3204,27 @@ static bool nbdriver_proc_name_hidden(const char *name, int length)
 
 static bool nbdriver_proc_path_hidden(const struct dentry *dentry)
 {
-    const struct dentry *child = dentry;
+    const struct dentry *proc_root;
     const struct dentry *parent;
-    unsigned int depth;
+    bool hidden;
 
-    if (!READ_ONCE(gpu_visibility_count))
+    if (!dentry || !READ_ONCE(gpu_visibility_count))
         return false;
+    proc_root = READ_ONCE(nbdriver_proc_root_path.dentry);
+    if (!proc_root || dentry == proc_root)
+        return false;
+
+    /* pid_revalidate is a global VFS hot path. Do not walk arbitrary parent
+     * dentries here: a stale/racing ancestor can turn this callback into a
+     * kernel fault. Only decide the direct /proc/<pid> case by pointer
+     * equality with the root dentry owned for the lifetime of this probe. */
     rcu_read_lock();
-    for (depth = 0; child && depth < 16; depth++, child = parent) {
-        parent = READ_ONCE(child->d_parent);
-        if (!parent || parent == child)
-            break;
-        if (nbdriver_proc_root_dentry(parent) &&
-            nbdriver_proc_name_hidden((const char *)child->d_name.name,
-                                      child->d_name.len)) {
-            rcu_read_unlock();
-            return true;
-        }
-    }
+    parent = READ_ONCE(dentry->d_parent);
+    hidden = parent == proc_root &&
+        nbdriver_proc_name_hidden((const char *)dentry->d_name.name,
+                                  dentry->d_name.len);
     rcu_read_unlock();
-    return false;
+    return hidden;
 }
 
 struct nbdriver_proc_filter_ctx {
