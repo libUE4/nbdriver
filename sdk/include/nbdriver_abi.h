@@ -931,4 +931,22 @@ struct nbdriver_context_request {
 };
 #define NBDRIVER_IOC_CONTEXT _IOWR(NBDRIVER_IOC_MAGIC, 0x2f, struct nbdriver_context_request)
 
+/* Optional atomic metadata extension; the original ABI-5 structs/commands
+ * remain byte-for-byte compatible. A successful context commit relocates the
+ * same paused execution point before ERET, without REMOVE/cancellation or an
+ * additional physical slot. Only register-only replies are accepted here. */
+#define NBDRIVER_CONTEXT_TRANSITION_AVAILABLE (1U << 5)
+struct nbdriver_context_transition {
+    nbdriver_u32 version, size, flags, instruction;
+    nbdriver_u64 address, old_address;
+    struct nbdriver_ldr_filter_rule filter;
+};
+struct nbdriver_context_transition_request {
+    struct nbdriver_context_request context;
+    struct nbdriver_context_transition transition;
+};
+#define NBDRIVER_IOC_CONTEXT_TRANSITION \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x30, struct nbdriver_context_transition_request)
+
+
 #endif /* NBDRIVER_ABI_H */

@@ -946,6 +946,24 @@ struct nbdriver_context_request {
 };
 #define NBDRIVER_IOC_CONTEXT _IOWR(NBDRIVER_IOC_MAGIC, 0x2f, struct nbdriver_context_request)
 
+/* Optional atomic metadata extension; the original ABI-5 structs/commands
+ * remain byte-for-byte compatible. A successful context commit relocates the
+ * same paused execution point before ERET, without REMOVE/cancellation or an
+ * additional physical slot. Only register-only replies are accepted here. */
+#define NBDRIVER_CONTEXT_TRANSITION_AVAILABLE (1U << 5)
+struct nbdriver_context_transition {
+    nbdriver_u32 version, size, flags, instruction;
+    nbdriver_u64 address, old_address;
+    struct nbdriver_ldr_filter_rule filter;
+};
+struct nbdriver_context_transition_request {
+    struct nbdriver_context_request context;
+    struct nbdriver_context_transition transition;
+};
+#define NBDRIVER_IOC_CONTEXT_TRANSITION \
+    _IOWR(NBDRIVER_IOC_MAGIC, 0x30, struct nbdriver_context_transition_request)
+
+
 static inline int nbdriver_bootstrap_try(unsigned int number, int *observed_error)
 {
     struct nbdriver_abi_info info;
@@ -1861,6 +1879,26 @@ static inline int nbdriver_context(int fd, struct nbdriver_context_request *r)
     if (result < 0) return -1;
     if (r->version != NBDRIVER_CONTEXT_VERSION || r->size != sizeof(*r) ||
         r->operation != operation || r->error) { errno = EPROTO; return -1; }
+    return 0;
+}
+
+static inline int nbdriver_context_retarget(int fd,
+    struct nbdriver_context_transition_request *r)
+{
+    int result;
+    if (fd < 0 || !r) { errno = EINVAL; return -1; }
+    r->context.version = NBDRIVER_CONTEXT_VERSION;
+    r->context.size = sizeof(r->context);
+    r->transition.version = 1;
+    r->transition.size = sizeof(r->transition);
+    result = ioctl(fd, NBDRIVER_IOC_CONTEXT_TRANSITION, r);
+    if (result < 0) return -1;
+    if (r->context.version != NBDRIVER_CONTEXT_VERSION ||
+        r->context.size != sizeof(r->context) ||
+        r->context.operation != NBDRIVER_CONTEXT_REPLY || r->context.error ||
+        r->transition.version != 1 || r->transition.size != sizeof(r->transition)) {
+        errno = EPROTO; return -1;
+    }
     return 0;
 }
 

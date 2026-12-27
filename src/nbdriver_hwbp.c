@@ -176,7 +176,7 @@ struct hwb_point {
     u64 start_ns, thread_start_ns;
     s32 pid, tid;
     u32 type, length;
-    bool group, armed, retiring, context;
+    bool group, armed, retiring, context, filter_enabled;
     struct hwb_fp_scale *fast;
     struct hwb_ldr_filter *filter;
     int error;
@@ -329,7 +329,7 @@ static int hwb_breakpoint(unsigned long address, hwb_esr_t esr, struct pt_regs *
         if (!hwb_owned(slot, installed, control)) continue;
         if (hwb_matches(point)) {
             const bool capture = point->armed;
-            if (point->filter && capture && !point->retiring && hwb_ldr_filter_hit(point->filter, regs)) {
+            if (point->filter_enabled && point->filter && capture && !point->retiring && hwb_ldr_filter_hit(point->filter, regs)) {
                 ++point->sequence;handled = true;continue;
             }
             if (point->fast && capture && !point->retiring && hwb_fp_hit(point->fast, regs)) {
@@ -536,6 +536,13 @@ static int hwb_add(struct file *owner, struct nbdriver_hwbp_request *request)
         if (nbdriver_read_mm(mm, &check, (u8 *)&instruction, false) || check.copied != 4 ||
             instruction != point->filter->rule.instruction) { error = -ENOEXEC; goto free_point; }
     }
+    /* Reserve bounded filter storage for context points once at ADD, so a
+     * paused-point transition never allocates or frees IRQ-visible storage. */
+    if ((request->flags & NBDRIVER_HWBP_CONTEXT) && !point->filter) {
+        point->filter = kvzalloc(sizeof(*point->filter), GFP_KERNEL);
+        if (!point->filter) { error = -ENOMEM; goto free_point; }
+    }
+    point->filter_enabled = !!(request->flags & NBDRIVER_HWBP_LDR_FILTER);
     point->owner = owner; point->task = task; point->mm = mm;
     point->pid = request->pid;
     point->tid = request->tid ? task_pid_vnr(task) : 0;
@@ -594,6 +601,69 @@ static struct hwb_point *hwb_find(struct file *owner, u64 handle)
     return NULL;
 }
 
+/* Task-context transaction boundary. No addresses or domain behavior are
+ * embedded in the driver. No REMOVE, allocation, cancellation, register/data
+ * writes or slot allocation occurs in begin/end. Lock order stays
+ * hwb_control -> hwb_lock, matching removal and ordinary rearm. */
+int nbdriver_hwbp_transition_begin(struct file *owner, unsigned long long handle,
+    const struct nbdriver_context_transition *t)
+{
+    struct hwb_point *point;
+    unsigned long flags;
+    unsigned int i;
+    u64 base, control;
+    int error = 0;
+    mutex_lock(&hwb_control);
+    point = hwb_find(owner, handle);
+    if (!point) { error = -ENOENT; goto out; }
+    raw_spin_lock_irqsave(&hwb_lock, flags);
+    if (!hwb_available || nbdriver_runtime_quiesced()) error = -ESHUTDOWN;
+    else if (!point->context || point->fast || !point->filter ||
+        point->type != NBDRIVER_HWBP_X) error = -EOPNOTSUPP;
+    else if (point->retiring || point->armed || !hwb_live(point) ||
+        point->mm != current->mm || !hwb_matches(point) ||
+        point->address != t->old_address) error = -ESTALE;
+    else if (t->address >= point->mm->task_size ||
+        4 > point->mm->task_size - t->address ||
+        !nbd_hwb_shape(t->address, NBDRIVER_HWBP_X, 4, &base, &control)) error = -EINVAL;
+    for (i = 0; !error && i < 8; ++i) {
+        const struct hwb_point *other = hwb_points[i];
+        if (other && other != point && other->mm == point->mm &&
+            other->address == t->address &&
+            (other->group || point->group || other->task == point->task)) error = -EEXIST;
+    }
+    raw_spin_unlock_irqrestore(&hwb_lock, flags);
+    if (!error) return 0; /* caller owns hwb_control until end */
+out:
+    mutex_unlock(&hwb_control);
+    return error;
+}
+
+void nbdriver_hwbp_transition_end(struct file *owner, unsigned long long handle,
+    const struct nbdriver_context_transition *t, bool apply, bool rearm)
+{
+    struct hwb_point *point = hwb_find(owner, handle);
+    unsigned long flags;
+    bool update = false;
+    /* A successful begin pins this exact point under hwb_control. All fallible
+     * work precedes publication. A failed register commit leaves it unchanged. */
+    if (apply && point) {
+        raw_spin_lock_irqsave(&hwb_lock, flags);
+        point->address = t->address;
+        point->base = t->address;
+        point->control = 0x1e5U; /* same verified 4-byte EL0 execution shape */
+        point->filter_enabled = !!(t->flags & NBDRIVER_HWBP_LDR_FILTER);
+        point->filter->rule = t->filter;
+        point->filter->skips = 0;
+        point->error = 0;
+        if (rearm) { point->armed = true; atomic_inc(&hwb_armed); }
+        update = true;
+        raw_spin_unlock_irqrestore(&hwb_lock, flags);
+    }
+    if (update) on_each_cpu(hwb_apply_cpu, NULL, 1);
+    mutex_unlock(&hwb_control);
+}
+
 static void hwb_status(struct nbdriver_hwbp_request *request, struct hwb_point *point)
 {
     unsigned long flags;
@@ -616,7 +686,7 @@ static void hwb_status(struct nbdriver_hwbp_request *request, struct hwb_point *
     if (point->armed) request->flags |= NBDRIVER_HWBP_ARMED;
     if (point->fast) { request->flags |= NBDRIVER_HWBP_FP_SCALE; request->dropped = point->fast->applies; }
     else request->flags &= ~NBDRIVER_HWBP_FP_SCALE;
-    if (point->filter) { request->flags |= NBDRIVER_HWBP_LDR_FILTER;request->dropped = point->filter->skips; }
+    if (point->filter_enabled && point->filter) { request->flags |= NBDRIVER_HWBP_LDR_FILTER;request->dropped = point->filter->skips; }
     else request->flags &= ~NBDRIVER_HWBP_LDR_FILTER;
     if (point->context) request->flags |= NBDRIVER_HWBP_CONTEXT;
     if (!hwb_live(point)) request->flags |= NBDRIVER_HWBP_TARGET_GONE;

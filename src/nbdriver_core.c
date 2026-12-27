@@ -206,12 +206,15 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 	    command != NBDRIVER_IOC_UDP_STATUS &&
 	    command != NBDRIVER_IOC_GYRO &&
 	    command != NBDRIVER_IOC_HWBP &&
-	    command != NBDRIVER_IOC_CONTEXT)
+	    command != NBDRIVER_IOC_CONTEXT &&
+	    command != NBDRIVER_IOC_CONTEXT_TRANSITION)
 		return -ESHUTDOWN;
 
 	switch (command) {
 	case NBDRIVER_IOC_CONFIG:
 		return nbdriver_config_ioctl(argument);
+	case NBDRIVER_IOC_CONTEXT_TRANSITION:
+		return nbdriver_context_transition_ioctl(file, argument);
 	case NBDRIVER_IOC_CONTEXT:
 		return nbdriver_context_ioctl(file, argument);
 	case NBDRIVER_IOC_HWBP:

@@ -26,13 +26,17 @@
 #include "nbdriver_log.h"
 #include "nbdriver_sf_groups.h"
 #include "nbdriver_task_layout.h"
+#include "nbdriver_context_transition.h"
+
+static_assert(sizeof(struct nbdriver_context_transition) == 96);
 
 struct context_event {
     struct callback_head work;
     struct list_head list;
     struct file *owner; /* identity only, never dereferenced */
     refcount_t refs;
-    bool ready, delivered, replied, cancelled;
+    bool ready, delivered, replied, cancelled, moving;
+    struct nbdriver_context_transition transition;
     struct nbdriver_context_request capture, reply;
 };
 static LIST_HEAD(context_events);
@@ -164,6 +168,24 @@ restore:
     return -EFAULT;
 }
 
+static int commit_transition(struct context_event *event, struct pt_regs *regs)
+{
+    const struct nbdriver_context_transition *t = &event->transition;
+    u32 instruction = 0;
+    int error;
+    if (!nbd_context_transition_valid(t, &event->reply, event->capture.regs.pc))
+        return -EINVAL;
+    if (copy_from_user(&instruction, u64_to_user_ptr(t->address), sizeof(instruction)))
+        return -EFAULT;
+    if (instruction != t->instruction) return -ENOEXEC;
+    error = nbdriver_hwbp_transition_begin(event->owner, event->capture.handle, t);
+    if (error) return error;
+    error = commit_context(event, regs);
+    nbdriver_hwbp_transition_end(event->owner, event->capture.handle, t, !error,
+        !error && (event->reply.flags & NBDRIVER_CONTEXT_REARM));
+    return error;
+}
+
 /* Named assembly entry; strict kernel builds require its C prototype. */
 struct module *nbdriver_context_work_run(struct callback_head *head);
 
@@ -201,9 +223,12 @@ __visible __used noinline struct module *nbdriver_context_work_run(struct callba
         (event->reply.flags & NBDRIVER_CONTEXT_APPLY)) error = 0;
     spin_unlock_irqrestore(&context_lock, flags);
     if (!error && !nbdriver_runtime_quiesced()) {
-        error = commit_context(event, regs);
-        rearm = !error && (event->reply.flags & NBDRIVER_CONTEXT_REARM) &&
-            regs->pc != event->capture.regs.pc;
+        if (event->moving) error = commit_transition(event, regs);
+        else {
+            error = commit_context(event, regs);
+            rearm = !error && (event->reply.flags & NBDRIVER_CONTEXT_REARM) &&
+                regs->pc != event->capture.regs.pc;
+        }
     }
 finish:
     spin_lock_irqsave(&context_lock, flags);
@@ -269,19 +294,24 @@ void nbdriver_context_cancel(struct file *owner, unsigned long long handle)
     spin_unlock_irqrestore(&context_lock, flags);
     wake_up_all(&context_wait);
 }
-long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
+static long context_ioctl(struct file *owner, unsigned long argument, bool moving)
 {
     struct nbdriver_context_request *r;
+    struct nbdriver_context_transition_request *extended = NULL;
+    void *allocation;
     struct context_event *event, *found = NULL;
     unsigned long flags;
     int error = 0;
     if (!capable(CAP_SYS_PTRACE) && !nbdriver_sf_control_caller()) return -EPERM;
-    r = memdup_user((void __user *)argument, sizeof(*r));
-    if (IS_ERR(r)) return PTR_ERR(r);
+    allocation = memdup_user((void __user *)argument, moving ? sizeof(*extended) : sizeof(*r));
+    if (IS_ERR(allocation)) return PTR_ERR(allocation);
+    if (moving) { extended = allocation; r = &extended->context; }
+    else r = allocation;
+    if (moving && r->operation != NBDRIVER_CONTEXT_REPLY) { error = -EINVAL; goto out; }
     if (r->version != NBDRIVER_CONTEXT_VERSION || r->size != sizeof(*r) ||
         r->reserved || r->operation > NBDRIVER_CONTEXT_OUTCOME) { error = -EINVAL; goto out; }
     if (r->operation == NBDRIVER_CONTEXT_INFO) {
-        r->flags = nbdriver_context_ready() ? NBDRIVER_CONTEXT_AVAILABLE | NBDRIVER_CONTEXT_FP : 0;
+        r->flags = nbdriver_context_ready() ? NBDRIVER_CONTEXT_AVAILABLE | NBDRIVER_CONTEXT_FP | NBDRIVER_CONTEXT_TRANSITION_AVAILABLE : 0;
         goto reply;
     }
     if (r->operation == NBDRIVER_CONTEXT_OUTCOME) {
@@ -312,7 +342,14 @@ long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
             error = -ESTALE;
         else if (r->flags & ~(NBDRIVER_CONTEXT_APPLY | NBDRIVER_CONTEXT_REARM)) error = -EINVAL;
         else if (nbdriver_runtime_quiesced()) error = -ESHUTDOWN;
-        else { event->reply = *r; event->replied = true; }
+        else if (moving && !nbd_context_transition_valid(&extended->transition, r,
+            event->capture.regs.pc)) error = -EINVAL;
+        else {
+            event->reply = *r;
+            if (moving) event->transition = extended->transition;
+            event->moving = moving;
+            event->replied = true;
+        }
         found = event; refcount_inc(&event->refs); break;
     }
     spin_unlock_irqrestore(&context_lock, flags);
@@ -320,7 +357,7 @@ long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
     if (r->operation == NBDRIVER_CONTEXT_REPLY) wake_up_all(&context_wait);
 reply:
     r->error = error;
-    if (copy_to_user((void __user *)argument, r, sizeof(*r))) {
+    if (copy_to_user((void __user *)argument, allocation, moving ? sizeof(*extended) : sizeof(*r))) {
         if (found && r->operation == NBDRIVER_CONTEXT_NEXT) {
             spin_lock_irqsave(&context_lock, flags); found->delivered = false;
             spin_unlock_irqrestore(&context_lock, flags);
@@ -329,8 +366,12 @@ reply:
     }
 out:
     if (found) event_put(found);
-    kfree(r); return error;
+    kfree(allocation); return error;
 }
+long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
+{ return context_ioctl(owner, argument, false); }
+long nbdriver_context_transition_ioctl(struct file *owner, unsigned long argument)
+{ return context_ioctl(owner, argument, true); }
 bool nbdriver_context_ready(void) { return context_task_work && context_flush_fp; }
 void nbdriver_context_init(void)
 {
