@@ -605,7 +605,7 @@ long nbdriver_hwbp_ioctl(struct file *owner, unsigned long argument)
     if (!capable(CAP_SYS_PTRACE) && !nbdriver_sf_control_caller()) return -EPERM;
     if (!argument || copy_from_user(&request, (void __user *)argument, sizeof(request))) return -EFAULT;
     if (request.version != NBDRIVER_HWBP_ABI_VERSION || request.size != sizeof(request)) return -EPROTO;
-    if (request.reserved || request.operation > NBDRIVER_HWBP_FAST_READ) return -EINVAL;
+    if (request.reserved || request.operation > NBDRIVER_HWBP_RETARGET) return -EINVAL;
     if (request.operation == NBDRIVER_HWBP_READ) {
         if (!request.handle || !request.records || !request.capacity || request.capacity > NBDRIVER_HWBP_RECORDS) return -EINVAL;
         records = kvmalloc_array(request.capacity, sizeof(*records), GFP_KERNEL);
@@ -647,6 +647,41 @@ long nbdriver_hwbp_ioctl(struct file *owner, unsigned long argument)
             else { point->error = 0; point->armed = true; atomic_inc(&hwb_armed); }
             raw_spin_unlock_irqrestore(&hwb_lock, flags);
             if (!error) on_each_cpu(hwb_apply_cpu, NULL, 1);
+        } else if (request.operation == NBDRIVER_HWBP_RETARGET) {
+            u64 next_base = 0, next_control = 0;
+            if (!(point->context) || request.pid != point->pid ||
+                request.expected_start_ns != point->start_ns ||
+                request.type != point->type || request.length != point->length ||
+                !nbd_hwb_shape(request.address, request.type, request.length,
+                    &next_base, &next_control)) error = -EINVAL;
+            else {
+                raw_spin_lock_irqsave(&hwb_lock, flags);
+                if (!hwb_live(point)) error = -ESTALE;
+                else if (point->retiring) error = -ESHUTDOWN;
+                else if (point->armed) error = -EALREADY;
+                else {
+                    unsigned int i;
+                    for (i = 0; i < ARRAY_SIZE(hwb_points); ++i) {
+                        struct hwb_point *other = hwb_points[i];
+                        if (other && other != point && other->mm == point->mm &&
+                            other->address == request.address &&
+                            (other->group || point->group || other->task == point->task)) {
+                            error = -EEXIST;
+                            break;
+                        }
+                    }
+                }
+                if (!error) {
+                    point->address = request.address;
+                    point->base = next_base;
+                    point->control = next_control;
+                    point->error = 0;
+                    point->armed = true;
+                    atomic_inc(&hwb_armed);
+                }
+                raw_spin_unlock_irqrestore(&hwb_lock, flags);
+                if (!error) on_each_cpu(hwb_apply_cpu, NULL, 1);
+            }
         } else if (request.operation == NBDRIVER_HWBP_READ) {
             raw_spin_lock_irqsave(&hwb_lock, flags);
             if (request.after_sequence > point->sequence) error = -EINVAL;

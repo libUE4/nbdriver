@@ -847,6 +847,7 @@ struct nbdriver_gyro_request {
 #define NBDRIVER_HWBP_FP_SCALE (1U << 5)
 #define NBDRIVER_HWBP_PAUSE 6U
 #define NBDRIVER_HWBP_FAST_READ 7U
+#define NBDRIVER_HWBP_RETARGET 8U /* atomically retarget a disarmed point; preserves handle/context */
 #define NBDRIVER_FP_CACHE_SIZE 256U
 struct nbdriver_fp_scale_rule {
     nbdriver_u32 version, size, instruction, factor;
