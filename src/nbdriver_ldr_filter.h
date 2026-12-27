@@ -33,7 +33,9 @@ static inline int nbd_ldr_filter_matches(const struct nbdriver_ldr_filter_rule *
 static inline int nbd_ldr_filter_address(nbdriver_u64 tagged_base, unsigned int offset,
     nbdriver_u64 *at)
 {
-    const nbdriver_u64 base = tagged_base & 0x00ffffffffffffffULL;
+    /* Tagged addresses fall back: do not bypass a possible user MTE tag fault. */
+    const nbdriver_u64 base = tagged_base;
+    if (base >> 56) return 0;
     if (!base || base > (~(nbdriver_u64)0) - offset - 4U) return 0;
     *at = base + offset;return 1;
 }
