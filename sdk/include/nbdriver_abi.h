@@ -845,6 +845,21 @@ struct nbdriver_gyro_request {
  * hits before FAST_READ exports restoration ownership. No rendezvous/IPI on
  * a successful hit; INFO reports applied count in dropped for this mode. */
 #define NBDRIVER_HWBP_FP_SCALE (1U << 5)
+
+/* Generic scalar-load context prefilter. On a nonmatching 32-bit key, emulate
+ * the verified LDR St,[Xn,#imm] in IRQ context without target-memory writes or
+ * a userspace rendezvous. Matching keys and nofault-read/FP failures use the
+ * ordinary context path. Requires CONTEXT and excludes FP_SCALE.
+ * ADD: records=&rule, capacity=1. INFO: dropped=successfully skipped hits.
+ */
+#define NBDRIVER_HWBP_LDR_FILTER (1U << 6)
+#define NBDRIVER_LDR_FILTER_VALUES 8U
+struct nbdriver_ldr_filter_rule {
+    nbdriver_u32 version, size, instruction, predicate_reg;
+    nbdriver_u32 predicate_offset, value_count, values[NBDRIVER_LDR_FILTER_VALUES];
+    nbdriver_u32 reserved[2];
+};
+
 #define NBDRIVER_HWBP_PAUSE 6U
 #define NBDRIVER_HWBP_FAST_READ 7U
 #define NBDRIVER_FP_CACHE_SIZE 256U
