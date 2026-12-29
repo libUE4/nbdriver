@@ -381,3 +381,18 @@ bool nbdriver_context_fp_pair(struct pt_regs *regs, unsigned int first,
     regs->pc += 4;
     return true;
 }
+
+/* Same already-established exception-context FP availability and flush contract
+ * as fp_pair. Emulate LDR S without arithmetic, user writes or a rendezvous.
+ * SVE/SME state is deliberately not handled by this fast path. */
+bool nbdriver_context_fp_scalar(struct pt_regs *regs, unsigned int reg, u32 value)
+{
+    struct user_fpsimd_state *fp;
+    if (!fp_usable() || reg >= 32) return false;
+    flush_fp();
+    fp = &nbdriver_task_thread(current)->uw.fpsimd_state;
+    fp->vregs[reg] = value;
+    set_thread_flag(TIF_FOREIGN_FPSTATE);
+    regs->pc += 4;
+    return true;
+}

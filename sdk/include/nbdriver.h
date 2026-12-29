@@ -849,6 +849,22 @@ struct nbdriver_gyro_request {
 #define NBDRIVER_HWBP_FAST_READ 7U
 /* Same owned context handle/slot; only a disarmed point may be moved. */
 #define NBDRIVER_HWBP_RETARGET 8U
+/* Opt-in scalar LDR-S passthrough filter for a CONTEXT point. Relevant keys
+ * or saved return PCs still rendezvous unchanged. Unmatched reads emulate only
+ * the validated original instruction in current-task FP state: no user-memory
+ * writes, queue, sleep, retarget or cross-CPU IPI. Unsupported FP modes and any
+ * read/validation failure fall back to ordinary CONTEXT capture. INFO.dropped
+ * is the fast-passthrough count only for this explicitly flagged mode. */
+#define NBDRIVER_HWBP_LDR_FILTER (1U << 6)
+#define NBDRIVER_LDR_FILTER_VERSION 1U
+struct nbdriver_ldr_filter_rule {
+    nbdriver_u32 version, size, instruction, key_offset;
+    nbdriver_u32 key_count, caller_count, stack_return_offset, reserved;
+    nbdriver_u64 address;
+    nbdriver_u32 keys[2];
+    nbdriver_u64 callers[4];
+};
+
 #define NBDRIVER_FP_CACHE_SIZE 256U
 struct nbdriver_fp_scale_rule {
     nbdriver_u32 version, size, instruction, factor;
