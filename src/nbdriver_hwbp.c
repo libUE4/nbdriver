@@ -691,7 +691,19 @@ long nbdriver_hwbp_ioctl(struct file *owner, unsigned long argument)
                     atomic_inc(&hwb_armed);
                 }
                 raw_spin_unlock_irqrestore(&hwb_lock, flags);
-                if (!error) on_each_cpu(hwb_apply_cpu, NULL, 1);
+                if (!error) {
+                    /* A thread-exclusive point can execute on only one CPU.
+                     * Publish under hwb_lock before reading task_cpu: if it
+                     * migrates before/after this snapshot, switch-in observes
+                     * the published point under the same lock. Old CPUs clear
+                     * the slot on switch-out. Keep group points synchronous
+                     * across all CPUs; never infer a group from one capture. */
+                    if (!point->group)
+                        on_each_cpu_mask(cpumask_of(task_cpu(point->task)),
+                            hwb_apply_cpu, NULL, 1);
+                    else
+                        on_each_cpu(hwb_apply_cpu, NULL, 1);
+                }
             }
         } else if (request.operation == NBDRIVER_HWBP_READ) {
             raw_spin_lock_irqsave(&hwb_lock, flags);
