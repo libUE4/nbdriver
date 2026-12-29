@@ -847,6 +847,8 @@ struct nbdriver_gyro_request {
 #define NBDRIVER_HWBP_FP_SCALE (1U << 5)
 #define NBDRIVER_HWBP_PAUSE 6U
 #define NBDRIVER_HWBP_FAST_READ 7U
+/* Same owned context handle/slot; only a disarmed point may be moved. */
+#define NBDRIVER_HWBP_RETARGET 8U
 #define NBDRIVER_FP_CACHE_SIZE 256U
 struct nbdriver_fp_scale_rule {
     nbdriver_u32 version, size, instruction, factor;
@@ -888,6 +890,8 @@ struct nbdriver_hwbp_request {
 #define NBDRIVER_CONTEXT_NEXT 1U
 #define NBDRIVER_CONTEXT_REPLY 2U
 #define NBDRIVER_CONTEXT_OUTCOME 3U
+/* Interruptible, bounded 20ms wait for the exact owner/handle/event outcome. */
+#define NBDRIVER_CONTEXT_OUTCOME_WAIT 4U
 #define NBDRIVER_CONTEXT_AVAILABLE (1U << 0)
 #define NBDRIVER_CONTEXT_FP (1U << 1)
 #define NBDRIVER_CONTEXT_APPLY (1U << 2)
