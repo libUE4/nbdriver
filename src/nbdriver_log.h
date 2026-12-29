@@ -13,8 +13,10 @@
 	pr_err_ratelimited("nbdriver: " fmt, ##__VA_ARGS__)
 #define nbd_warn(fmt, ...) \
 	pr_warn_ratelimited("nbdriver: " fmt, ##__VA_ARGS__)
+/* Release build: type-check INFO messages without emitting or evaluating them.
+ * Keep rate-limited warnings and errors for real failures. */
 #define nbd_info(fmt, ...) \
-	pr_info("nbdriver: " fmt, ##__VA_ARGS__)
+	no_printk(KERN_INFO "nbdriver: " fmt, ##__VA_ARGS__)
 
 /* 解析失败只报一次，避免同一符号刷屏。 */
 void nbdriver_log_missing_once(const char *stage, const char *symbol, int error);

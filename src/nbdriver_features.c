@@ -44,6 +44,7 @@
 #include "nbdriver_metadata_helpers.h"
 #include "nbdriver_query.h"
 #include "nbdriver_read.h"
+#include "nbdriver_log.h"
 
 /* A kprobe pre-handler that skips a function must emulate RET, including
  * clearing the saved branch type. An indirect call can enter the probe with
@@ -3950,7 +3951,7 @@ static atomic64_t nbdriver_pidfd_hits = ATOMIC64_INIT(0);
 static void nbdriver_pidfd_note_hit(void)
 {
     if (atomic64_inc_return(&nbdriver_pidfd_hits) == 1)
-        pr_info("nbpf: pidfd/kill visibility active\n");
+        nbd_info("nbpf: pidfd/kill visibility active\n");
 }
 
 /* Shared with the /proc and pid-table hooks: same target table, same liveness
@@ -4038,7 +4039,7 @@ static int NBDRIVER_NO_CFI nbdriver_kill_pre(struct kprobe *probe, struct pt_reg
 
     (void)probe;
     if (atomic64_inc_return(&nbdriver_pidfd_hits) <= 3)
-        pr_info("nbpf: kill pid=%ld hidden=%d\n", pid, hit);
+        nbd_info("nbpf: kill pid=%ld hidden=%d\n", pid, hit);
     if (!hit)
         return 0;
     nbdriver_kprobe_emulate_return(regs, (unsigned long)-ESRCH);
