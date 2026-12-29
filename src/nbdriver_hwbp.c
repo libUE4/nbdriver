@@ -590,7 +590,18 @@ void nbdriver_hwbp_context_rearm(struct file *owner, unsigned long long handle)
         }
         raw_spin_unlock_irqrestore(&hwb_lock, flags);
     }
-    if (apply) on_each_cpu(hwb_apply_cpu, NULL, 1);
+    if (apply) {
+        /* task_work executes on this exact task. Thread-exclusive points
+         * cannot run on another CPU concurrently; the switch/hotplug path
+         * restores them after migration. Group/foreign points still sync. */
+        if (!point->group && point->task == current) {
+            preempt_disable();
+            hwb_apply_cpu(NULL);
+            preempt_enable();
+        } else {
+            on_each_cpu(hwb_apply_cpu, NULL, 1);
+        }
+    }
     mutex_unlock(&hwb_control);
 }
 
@@ -700,10 +711,19 @@ status:
     hwb_status(&request, point);
     if (!error && request.error) error = request.error;
     request.error = error;
-    if (request.operation != NBDRIVER_HWBP_INFO && request.operation != NBDRIVER_HWBP_READ && request.operation != NBDRIVER_HWBP_FAST_READ)
-        nbd_info("stage=hwbp operation=%u status=%s error=%d type=%u hits=%llu\n",
-            request.operation, error ? "failed" : "ok", error, request.type,
-            (unsigned long long)request.hits);
+    if (request.operation != NBDRIVER_HWBP_INFO && request.operation != NBDRIVER_HWBP_READ && request.operation != NBDRIVER_HWBP_FAST_READ) {
+        /* Diagnostic build: retain failures and lifecycle messages. Successful
+         * hot-path operations share the kernel's bounded log rate only. */
+        if (error)
+            nbd_warn("stage=hwbp operation=%u status=failed error=%d type=%u hits=%llu\n",
+                request.operation, error, request.type, (unsigned long long)request.hits);
+        else if (request.operation == NBDRIVER_HWBP_RETARGET || request.operation == NBDRIVER_HWBP_REARM)
+            pr_info_ratelimited("nbdriver: stage=hwbp operation=%u status=ok error=0 type=%u hits=%llu\n",
+                request.operation, request.type, (unsigned long long)request.hits);
+        else
+            nbd_info("stage=hwbp operation=%u status=ok error=0 type=%u hits=%llu\n",
+                request.operation, request.type, (unsigned long long)request.hits);
+    }
     if (copy_to_user((void __user *)argument, &request, sizeof(request))) {
         /* A failed ADD reply must not leave an unreachable live breakpoint. */
         if (added) hwb_remove_points(owner, added);
