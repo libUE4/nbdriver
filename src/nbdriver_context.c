@@ -52,6 +52,17 @@ static bool context_has_ready(struct file *owner)
     spin_unlock_irqrestore(&context_lock, flags);
     return ready;
 }
+static bool context_outcome_ready(struct file *owner, u64 handle, u64 event)
+{
+    unsigned int i; unsigned long flags; bool ready = false;
+    spin_lock_irqsave(&context_lock, flags);
+    for (i = 0; i < ARRAY_SIZE(context_outcomes); ++i) {
+        const struct context_outcome *o = &context_outcomes[i];
+        if (o->owner == owner && o->event == event && o->handle == handle) { ready = true; break; }
+    }
+    spin_unlock_irqrestore(&context_lock, flags);
+    return ready;
+}
 static int (*context_task_work)(struct task_struct *, struct callback_head *, enum task_work_notify_mode);
 static void (*context_flush_fp)(void);
 static void (*context_sync_fp)(struct task_struct *);
@@ -279,13 +290,19 @@ long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
     r = memdup_user((void __user *)argument, sizeof(*r));
     if (IS_ERR(r)) return PTR_ERR(r);
     if (r->version != NBDRIVER_CONTEXT_VERSION || r->size != sizeof(*r) ||
-        r->reserved || r->operation > NBDRIVER_CONTEXT_OUTCOME) { error = -EINVAL; goto out; }
+        r->reserved || r->operation > NBDRIVER_CONTEXT_OUTCOME_WAIT) { error = -EINVAL; goto out; }
     if (r->operation == NBDRIVER_CONTEXT_INFO) {
         r->flags = nbdriver_context_ready() ? NBDRIVER_CONTEXT_AVAILABLE | NBDRIVER_CONTEXT_FP : 0;
         goto reply;
     }
-    if (r->operation == NBDRIVER_CONTEXT_OUTCOME) {
+    if (r->operation == NBDRIVER_CONTEXT_OUTCOME || r->operation == NBDRIVER_CONTEXT_OUTCOME_WAIT) {
         unsigned int i; error = -EAGAIN;
+        if (r->operation == NBDRIVER_CONTEXT_OUTCOME_WAIT) {
+            long waited = wait_event_interruptible_timeout(context_wait,
+                context_outcome_ready(owner, r->handle, r->event), msecs_to_jiffies(20));
+            if (waited < 0) { error = (int)waited; goto reply; }
+            if (!waited) { error = -ETIMEDOUT; goto reply; }
+        }
         spin_lock_irqsave(&context_lock, flags);
         for (i = 0; i < ARRAY_SIZE(context_outcomes); ++i) {
             const struct context_outcome *o = &context_outcomes[i];
