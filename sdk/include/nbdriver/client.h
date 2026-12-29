@@ -30,5 +30,8 @@ int nbdriver_udp_capture_stop(int fd);
 
 int nbdriver_hwbp(int fd, struct nbdriver_hwbp_request *request);
 int nbdriver_context(int fd, struct nbdriver_context_request *request);
+int nbdriver_draw_info(int fd, struct nbdriver_draw_info *info);
+int nbdriver_draw_submit(int fd, const void *packet, nbdriver_u32 bytes);
+int nbdriver_draw_hide(int fd);
 
 #endif /* NBDRIVER_CLIENT_H */

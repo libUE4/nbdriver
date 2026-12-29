@@ -12,7 +12,8 @@ nbdriver-y := nbdriver_core.o \
               nbdriver_touch.o \
               nbdriver_gyro.o \
               nbdriver_hwbp.o \
-              nbdriver_context.o
+              nbdriver_context.o \
+              nbdriver_draw.o
 
 # 公共 ABI 来自 sdk/include/；私有声明从 src/ 引用，保持内核与用户态协议一致。
 ccflags-y += -I$(src)/../sdk/include -I$(src)
