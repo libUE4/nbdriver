@@ -913,6 +913,12 @@ struct nbdriver_hwbp_request {
 #define NBDRIVER_CONTEXT_APPLY (1U << 2)
 #define NBDRIVER_CONTEXT_REARM (1U << 3)
 #define NBDRIVER_CONTEXT_COMMITTED (1U << 4)
+/* Optional reply + retarget transaction. INFO advertises this bit. REPLY must
+ * also APPLY, must not REARM or carry memory writes, and must select PC.
+ * reserved encodes a signed, four-byte-aligned 32-bit delta from captured PC
+ * to the next owned breakpoint. Old zero-reserved replies remain unchanged.
+ * No request size, ioctl number, global ABI version or existing flag changes. */
+#define NBDRIVER_CONTEXT_RETARGET (1U << 5)
 #define NBDRIVER_CONTEXT_SP (1ULL << 31)
 #define NBDRIVER_CONTEXT_PC (1ULL << 32)
 struct nbdriver_context_registers {

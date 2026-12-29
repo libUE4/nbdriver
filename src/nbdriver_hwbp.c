@@ -674,6 +674,60 @@ void nbdriver_hwbp_context_rearm(struct file *owner, unsigned long long handle)
     mutex_unlock(&hwb_control);
 }
 
+/* Task context only. The control mutex pins the handle through validation,
+ * register commit and re-arm. No mutex, waiting or usercopy in the raw handler.
+ * Exact current-thread ownership permits a pinned local register restore;
+ * process-group handles keep the existing synchronous all-CPU semantics. */
+int nbdriver_hwbp_context_commit(struct file *owner, unsigned long long handle,
+    unsigned long long source_pc, unsigned long long destination,
+    struct context_event *event, struct pt_regs *regs)
+{
+    struct hwb_point *point;
+    unsigned long flags;
+    unsigned int i;
+    u64 base = 0, control = 0;
+    bool local = false;
+    int error = 0;
+    if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+    if (!nbd_hwb_shape(destination, NBDRIVER_HWBP_X, 4, &base, &control)) return -EINVAL;
+    mutex_lock(&hwb_control);
+    point = hwb_find(owner, handle);
+    if (!point) { error = -ENOENT; goto out; }
+    if (!point->context || point->type != NBDRIVER_HWBP_X || point->length != 4 ||
+        destination >= point->mm->task_size || !hwb_matches(point)) {
+        error = -EINVAL; goto out;
+    }
+    if (nbdriver_runtime_quiesced()) { error = -ESHUTDOWN; goto out; }
+    raw_spin_lock_irqsave(&hwb_lock, flags);
+    if (point->retiring || point->armed || point->address != source_pc || !hwb_live(point))
+        error = -ESTALE;
+    for (i = 0; !error && i < ARRAY_SIZE(hwb_points); ++i) {
+        struct hwb_point *other = hwb_points[i];
+        if (other && other != point && other->mm == point->mm &&
+            other->address == destination &&
+            (other->group || point->group || other->task == point->task)) error = -EEXIST;
+    }
+    raw_spin_unlock_irqrestore(&hwb_lock, flags);
+    if (error) goto out;
+    /* Fused requests carry no memory ranges. Commit uses the established
+     * task-context GP/FPSIMD path, outside the raw lock, before arming. */
+    error = nbdriver_context_commit(event, regs);
+    if (error) goto out;
+    preempt_disable();
+    raw_spin_lock_irqsave(&hwb_lock, flags);
+    point->address = destination; point->base = base; point->control = control;
+    point->error = 0; point->armed = true; atomic_inc(&hwb_armed);
+    local = !point->group && point->task == current;
+    raw_spin_unlock_irqrestore(&hwb_lock, flags);
+    if (local) hwb_apply_cpu(NULL);
+    preempt_enable();
+    if (!local) on_each_cpu(hwb_apply_cpu, NULL, 1);
+    error = READ_ONCE(point->error);
+out:
+    mutex_unlock(&hwb_control);
+    return error;
+}
+
 long nbdriver_hwbp_ioctl(struct file *owner, unsigned long argument)
 {
     struct nbdriver_hwbp_request request;
