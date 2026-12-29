@@ -52,6 +52,20 @@ static bool context_has_ready(struct file *owner)
     spin_unlock_irqrestore(&context_lock, flags);
     return ready;
 }
+/* Called from task context only; lookup uses the same lock as publication. */
+static bool context_outcome_ready(struct file *owner, u64 handle, u64 event)
+{
+    unsigned int i; unsigned long flags; bool ready = false;
+    spin_lock_irqsave(&context_lock, flags);
+    for (i = 0; i < ARRAY_SIZE(context_outcomes); ++i) {
+        const struct context_outcome *o = &context_outcomes[i];
+        if (o->owner == owner && o->handle == handle && o->event == event) {
+            ready = true; break;
+        }
+    }
+    spin_unlock_irqrestore(&context_lock, flags);
+    return ready;
+}
 static int (*context_task_work)(struct task_struct *, struct callback_head *, enum task_work_notify_mode);
 static void (*context_flush_fp)(void);
 static void (*context_sync_fp)(struct task_struct *);
@@ -103,7 +117,7 @@ static bool fp_save_current(u64 *svcr)
 /* The target task owns these memory ranges at commit time. Register changes
  * occur only after all copies commit; restore earlier ranges on copy failure.
  * This is bounded small user memory, not a general remote-write engine. */
-static int commit_context(struct context_event *event, struct pt_regs *regs)
+int nbdriver_context_commit(struct context_event *event, struct pt_regs *regs)
 {
     const struct nbdriver_context_request *r = &event->reply;
     u8 original[2][16];
@@ -201,9 +215,15 @@ __visible __used noinline struct module *nbdriver_context_work_run(struct callba
         (event->reply.flags & NBDRIVER_CONTEXT_APPLY)) error = 0;
     spin_unlock_irqrestore(&context_lock, flags);
     if (!error && !nbdriver_runtime_quiesced()) {
-        error = commit_context(event, regs);
-        rearm = !error && (event->reply.flags & NBDRIVER_CONTEXT_REARM) &&
-            regs->pc != event->capture.regs.pc;
+        if (event->reply.flags & NBDRIVER_CONTEXT_RETARGET) {
+            const u64 next = event->capture.regs.pc + (s64)(s32)event->reply.reserved;
+            error = nbdriver_hwbp_context_commit(event->owner, event->capture.handle,
+                event->capture.regs.pc, next, event, regs);
+        } else {
+            error = nbdriver_context_commit(event, regs);
+            rearm = !error && (event->reply.flags & NBDRIVER_CONTEXT_REARM) &&
+                regs->pc != event->capture.regs.pc;
+        }
     }
 finish:
     spin_lock_irqsave(&context_lock, flags);
@@ -279,13 +299,28 @@ long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
     r = memdup_user((void __user *)argument, sizeof(*r));
     if (IS_ERR(r)) return PTR_ERR(r);
     if (r->version != NBDRIVER_CONTEXT_VERSION || r->size != sizeof(*r) ||
-        r->reserved || r->operation > NBDRIVER_CONTEXT_OUTCOME) { error = -EINVAL; goto out; }
+        r->operation > NBDRIVER_CONTEXT_OUTCOME_WAIT ||
+        (r->reserved && !(r->operation == NBDRIVER_CONTEXT_REPLY &&
+            (r->flags & NBDRIVER_CONTEXT_RETARGET)))) { error = -EINVAL; goto out; }
+    if (r->operation == NBDRIVER_CONTEXT_REPLY && (r->flags & NBDRIVER_CONTEXT_RETARGET) &&
+        ((r->flags & (NBDRIVER_CONTEXT_APPLY | NBDRIVER_CONTEXT_REARM)) != NBDRIVER_CONTEXT_APPLY ||
+         r->memory_count || !(r->gp_mask & NBDRIVER_CONTEXT_PC) || (r->reserved & 3))) {
+        error = -EINVAL; goto out;
+    }
     if (r->operation == NBDRIVER_CONTEXT_INFO) {
-        r->flags = nbdriver_context_ready() ? NBDRIVER_CONTEXT_AVAILABLE | NBDRIVER_CONTEXT_FP : 0;
+        r->flags = nbdriver_context_ready() ? NBDRIVER_CONTEXT_AVAILABLE | NBDRIVER_CONTEXT_FP | NBDRIVER_CONTEXT_RETARGET : 0;
         goto reply;
     }
-    if (r->operation == NBDRIVER_CONTEXT_OUTCOME) {
+    if (r->operation == NBDRIVER_CONTEXT_OUTCOME || r->operation == NBDRIVER_CONTEXT_OUTCOME_WAIT) {
         unsigned int i; error = -EAGAIN;
+        if (r->operation == NBDRIVER_CONTEXT_OUTCOME_WAIT) {
+            long waited;
+            if (!r->handle || !r->event) { error = -EINVAL; goto reply; }
+            waited = wait_event_interruptible_timeout(context_wait,
+                context_outcome_ready(owner, r->handle, r->event), msecs_to_jiffies(20));
+            if (waited < 0) { error = (int)waited; goto reply; }
+            if (!waited) { error = -ETIMEDOUT; goto reply; }
+        }
         spin_lock_irqsave(&context_lock, flags);
         for (i = 0; i < ARRAY_SIZE(context_outcomes); ++i) {
             const struct context_outcome *o = &context_outcomes[i];
@@ -310,7 +345,7 @@ long nbdriver_context_ioctl(struct file *owner, unsigned long argument)
         if (r->event != event->capture.event || r->handle != event->capture.handle) continue;
         if (event->replied || !event->delivered || ktime_get_ns() >= event->capture.deadline_ns)
             error = -ESTALE;
-        else if (r->flags & ~(NBDRIVER_CONTEXT_APPLY | NBDRIVER_CONTEXT_REARM)) error = -EINVAL;
+        else if (r->flags & ~(NBDRIVER_CONTEXT_APPLY | NBDRIVER_CONTEXT_REARM | NBDRIVER_CONTEXT_RETARGET)) error = -EINVAL;
         else if (nbdriver_runtime_quiesced()) error = -ESHUTDOWN;
         else { event->reply = *r; event->replied = true; }
         found = event; refcount_inc(&event->refs); break;
@@ -340,7 +375,7 @@ void nbdriver_context_init(void)
     if (!context_sync_fp)
         context_sync_fp = (void *)nbdriver_ksym_lookup_optional("sve_sync_to_fpsimd");
     context_update_fp = (void *)nbdriver_ksym_lookup_optional("fpsimd_update_current_state");
-    nbd_info("stage=context available=%u backend=task_work timeout_ms=20 native_sve=%u\n",
+    nbd_info("stage=context available=%u backend=task_work timeout_ms=20 outcome_wait=1 fused_retarget=1 native_sve=%u\n",
         nbdriver_context_ready(), !!(context_flush_fp && context_sync_fp && context_update_fp));
 }
 
@@ -355,6 +390,21 @@ bool nbdriver_context_fp_pair(struct pt_regs *regs, unsigned int first,
     fp = &nbdriver_task_thread(current)->uw.fpsimd_state;
     fp->vregs[first] = a;
     fp->vregs[second] = b;
+    set_thread_flag(TIF_FOREIGN_FPSTATE);
+    regs->pc += 4;
+    return true;
+}
+
+/* Same already-established exception-context FP availability and flush contract
+ * as fp_pair. Emulate LDR S without arithmetic, user writes or a rendezvous.
+ * SVE/SME state is deliberately not handled by this fast path. */
+bool nbdriver_context_fp_scalar(struct pt_regs *regs, unsigned int reg, u32 value)
+{
+    struct user_fpsimd_state *fp;
+    if (!fp_usable() || reg >= 32) return false;
+    flush_fp();
+    fp = &nbdriver_task_thread(current)->uw.fpsimd_state;
+    fp->vregs[reg] = value;
     set_thread_flag(TIF_FOREIGN_FPSTATE);
     regs->pc += 4;
     return true;

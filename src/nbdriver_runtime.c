@@ -58,7 +58,7 @@ int nbdriver_runtime_init(void)
 void nbdriver_runtime_exit(void)
 {
 	mutex_lock(&nbdriver_runtime_lock);
-	nbdriver_runtime.flags = 0;
+	WRITE_ONCE(nbdriver_runtime.flags, 0);
 	nbdriver_runtime.error = 0;
 	mutex_unlock(&nbdriver_runtime_lock);
 	nbd_info("stage=runtime status=stopped\n");
@@ -105,14 +105,16 @@ long nbdriver_runtime_control_ioctl(unsigned long argument)
 	} else if (control.command == NBDRIVER_RUNTIME_CONTROL_QUIESCE) {
 		ret = nbdriver_entry_quiesce();
 		if (!ret) {
-			nbdriver_runtime.flags &= ~NBDRIVER_RUNTIME_READY;
-			nbdriver_runtime.flags |= NBDRIVER_RUNTIME_QUIESCED;
+			WRITE_ONCE(nbdriver_runtime.flags,
+				(nbdriver_runtime.flags & ~NBDRIVER_RUNTIME_READY) |
+				NBDRIVER_RUNTIME_QUIESCED);
 		}
 	} else if (control.command == NBDRIVER_RUNTIME_CONTROL_RESUME) {
 		ret = nbdriver_entry_resume();
 		if (!ret) {
-			nbdriver_runtime.flags |= NBDRIVER_RUNTIME_READY;
-			nbdriver_runtime.flags &= ~NBDRIVER_RUNTIME_QUIESCED;
+			WRITE_ONCE(nbdriver_runtime.flags,
+				(nbdriver_runtime.flags | NBDRIVER_RUNTIME_READY) &
+				~NBDRIVER_RUNTIME_QUIESCED);
 		}
 	} else {
 		ret = -EINVAL;
@@ -132,13 +134,14 @@ long nbdriver_runtime_control_ioctl(unsigned long argument)
 	return ret;
 }
 
+/* Called from raw debug-exception/spinlocked paths as well as ioctls.
+ * This is a snapshot predicate, not a state transition or publication fence.
+ * Never take runtime_lock here: contention would sleep with IRQs/preemption
+ * disabled. State writers remain serialized and publish flags with WRITE_ONCE.
+ * QUIESCE still drains HWBP/IPI/RCU before its ioctl returns. */
 bool nbdriver_runtime_quiesced(void)
 {
-	bool quiesced;
-	mutex_lock(&nbdriver_runtime_lock);
-	quiesced = (nbdriver_runtime.flags & NBDRIVER_RUNTIME_QUIESCED) != 0;
-	mutex_unlock(&nbdriver_runtime_lock);
-	return quiesced;
+	return (READ_ONCE(nbdriver_runtime.flags) & NBDRIVER_RUNTIME_QUIESCED) != 0;
 }
 
 u32 nbdriver_runtime_features(void)

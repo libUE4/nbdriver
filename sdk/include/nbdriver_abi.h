@@ -847,6 +847,24 @@ struct nbdriver_gyro_request {
 #define NBDRIVER_HWBP_FP_SCALE (1U << 5)
 #define NBDRIVER_HWBP_PAUSE 6U
 #define NBDRIVER_HWBP_FAST_READ 7U
+/* Same owned context handle/slot; only a disarmed point may be moved. */
+#define NBDRIVER_HWBP_RETARGET 8U
+/* Opt-in scalar LDR-S passthrough filter for a CONTEXT point. Relevant keys
+ * or saved return PCs still rendezvous unchanged. Unmatched reads emulate only
+ * the validated original instruction in current-task FP state: no user-memory
+ * writes, queue, sleep, retarget or cross-CPU IPI. Unsupported FP modes and any
+ * read/validation failure fall back to ordinary CONTEXT capture. INFO.dropped
+ * is the fast-passthrough count only for this explicitly flagged mode. */
+#define NBDRIVER_HWBP_LDR_FILTER (1U << 6)
+#define NBDRIVER_LDR_FILTER_VERSION 1U
+struct nbdriver_ldr_filter_rule {
+    nbdriver_u32 version, size, instruction, key_offset;
+    nbdriver_u32 key_count, caller_count, stack_return_offset, reserved;
+    nbdriver_u64 address;
+    nbdriver_u32 keys[2];
+    nbdriver_u64 callers[4];
+};
+
 #define NBDRIVER_FP_CACHE_SIZE 256U
 struct nbdriver_fp_scale_rule {
     nbdriver_u32 version, size, instruction, factor;
@@ -888,11 +906,19 @@ struct nbdriver_hwbp_request {
 #define NBDRIVER_CONTEXT_NEXT 1U
 #define NBDRIVER_CONTEXT_REPLY 2U
 #define NBDRIVER_CONTEXT_OUTCOME 3U
+/* Interruptible, bounded 20ms wait for the exact owner/handle/event outcome. */
+#define NBDRIVER_CONTEXT_OUTCOME_WAIT 4U
 #define NBDRIVER_CONTEXT_AVAILABLE (1U << 0)
 #define NBDRIVER_CONTEXT_FP (1U << 1)
 #define NBDRIVER_CONTEXT_APPLY (1U << 2)
 #define NBDRIVER_CONTEXT_REARM (1U << 3)
 #define NBDRIVER_CONTEXT_COMMITTED (1U << 4)
+/* Optional reply + retarget transaction. INFO advertises this bit. REPLY must
+ * also APPLY, must not REARM or carry memory writes, and must select PC.
+ * reserved encodes a signed, four-byte-aligned 32-bit delta from captured PC
+ * to the next owned breakpoint. Old zero-reserved replies remain unchanged.
+ * No request size, ioctl number, global ABI version or existing flag changes. */
+#define NBDRIVER_CONTEXT_RETARGET (1U << 5)
 #define NBDRIVER_CONTEXT_SP (1ULL << 31)
 #define NBDRIVER_CONTEXT_PC (1ULL << 32)
 struct nbdriver_context_registers {
