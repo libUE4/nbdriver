@@ -33,7 +33,6 @@
 #include "nbdriver_gyro.h"
 #include "nbdriver_hwbp.h"
 #include "nbdriver_task_layout.h"
-#include "nbdriver_draw.h"
 
 static int __init nbdriver_init(void)
 {
