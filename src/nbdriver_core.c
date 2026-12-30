@@ -24,7 +24,6 @@
 #include "nbdriver_query.h"
 #include "nbdriver_metadata.h"
 #include "nbdriver_devpts.h"
-#include "nbdriver_draw.h"
 #include "nbdriver_runtime.h"
 #include "nbdriver_sf_groups.h"
 #include "nbdriver_config.h"
@@ -33,7 +32,6 @@
 #include "nbdriver_gyro.h"
 #include "nbdriver_hwbp.h"
 #include "nbdriver_task_layout.h"
-#include "nbdriver_draw.h"
 
 static int __init nbdriver_init(void)
 {
@@ -117,18 +115,9 @@ static int __init nbdriver_init(void)
 		goto err_runtime;
 	}
 
-	ret = nbdriver_draw_init();
-	if (ret) {
-		nbd_err("stage=module_init dependency=draw error=%d\n", ret);
-		goto err_entry;
-	}
-
 	nbd_info("stage=module_init status=loaded abi=%u entry=%s\n",
 		 NBDRIVER_ABI_VERSION, nbdriver_entry_target());
 	return 0;
-
-err_entry:
-	nbdriver_entry_exit();
 
 err_runtime:
 	nbdriver_config_exit();
@@ -157,7 +146,6 @@ err_comm:
 
 static void __exit nbdriver_exit(void)
 {
-	nbdriver_draw_exit();
 	nbdriver_config_exit();
 	nbdriver_runtime_exit();
 	nbdriver_entry_exit();
@@ -224,10 +212,6 @@ static long nbdriver_ioctl(struct file *file, unsigned int command,
 	switch (command) {
 	case NBDRIVER_IOC_CONFIG:
 		return nbdriver_config_ioctl(argument);
-	case NBDRIVER_IOC_DRAW_INFO:
-	case NBDRIVER_IOC_DRAW_SUBMIT:
-	case NBDRIVER_IOC_DRAW_HIDE:
-		return nbdriver_draw_ioctl(command, argument);
 	case NBDRIVER_IOC_CONTEXT:
 		return nbdriver_context_ioctl(file, argument);
 	case NBDRIVER_IOC_HWBP:

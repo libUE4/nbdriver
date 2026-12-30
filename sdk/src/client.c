@@ -266,22 +266,3 @@ int nbdriver_context(int fd, struct nbdriver_context_request *request)
     request->version = NBDRIVER_CONTEXT_VERSION; request->size = sizeof(*request);
     return ioctl(fd, NBDRIVER_IOC_CONTEXT, request);
 }
-
-int nbdriver_draw_info(int fd, struct nbdriver_draw_info *info)
-{
-	if (fd < 0 || !info) { errno = EINVAL; return -1; }
-	return ioctl(fd, NBDRIVER_IOC_DRAW_INFO, info);
-}
-
-int nbdriver_draw_submit(int fd, const void *packet, nbdriver_u32 bytes)
-{
-	if (fd < 0 || !packet || bytes < sizeof(struct nbdriver_draw_packet) ||
-	    bytes > NBDRIVER_DRAW_MAX_PACKET) { errno = EINVAL; return -1; }
-	return ioctl(fd, NBDRIVER_IOC_DRAW_SUBMIT, packet);
-}
-
-int nbdriver_draw_hide(int fd)
-{
-	if (fd < 0) { errno = EINVAL; return -1; }
-	return ioctl(fd, NBDRIVER_IOC_DRAW_HIDE);
-}

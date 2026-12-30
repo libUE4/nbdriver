@@ -942,42 +942,4 @@ struct nbdriver_context_request {
 };
 #define NBDRIVER_IOC_CONTEXT _IOWR(NBDRIVER_IOC_MAGIC, 0x2f, struct nbdriver_context_request)
 
-/* Additive draw-command transport. This is deliberately a transport-only ABI:
- * it validates and stores a frame, but does not patch DRM/SurfaceFlinger or
- * claim that pixels reached the panel. A display backend must explicitly
- * advertise NBDRIVER_DRAW_BACKEND_SCANOUT before a submit can present. */
-#define NBDRIVER_DRAW_ABI_VERSION 1U
-#define NBDRIVER_DRAW_MAX_COMMANDS 512U
-#define NBDRIVER_DRAW_MAX_PACKET (128U * 1024U)
-#define NBDRIVER_DRAW_BACKEND_NONE 0U
-#define NBDRIVER_DRAW_BACKEND_SCANOUT 1U
-#define NBDRIVER_DRAW_LINE 1U
-#define NBDRIVER_DRAW_RECT 2U
-#define NBDRIVER_DRAW_FILL 3U
-#define NBDRIVER_DRAW_TEXT 4U
-#define NBDRIVER_DRAW_CLEAR (1U << 0)
-struct nbdriver_draw_packet {
-	nbdriver_u32 magic, version, bytes, commands;
-	nbdriver_u32 flags, reserved[3];
-};
-struct nbdriver_draw_command {
-	nbdriver_u32 op, argb;
-	nbdriver_s32 x, y, x2, y2;
-	nbdriver_u32 thickness, scale;
-	nbdriver_u32 text_offset, text_bytes, reserved[2];
-};
-struct nbdriver_draw_info {
-	nbdriver_u32 abi, width, height, backend;
-	nbdriver_u32 attached, enabled, blocked;
-	nbdriver_s32 last_error;
-	nbdriver_u64 submitted, accepted, rejected;
-	nbdriver_u32 max_commands, max_packet, reserved[4];
-};
-#define NBDRIVER_DRAW_MAGIC 0x3157444EU /* "NWD1", little endian */
-#define NBDRIVER_IOC_DRAW_INFO \
-	_IOR(NBDRIVER_IOC_MAGIC, 0x34, struct nbdriver_draw_info)
-#define NBDRIVER_IOC_DRAW_SUBMIT \
-	_IOW(NBDRIVER_IOC_MAGIC, 0x35, struct nbdriver_draw_packet)
-#define NBDRIVER_IOC_DRAW_HIDE _IO(NBDRIVER_IOC_MAGIC, 0x36)
-
 #endif /* NBDRIVER_ABI_H */
