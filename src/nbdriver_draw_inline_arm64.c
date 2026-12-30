@@ -5,9 +5,11 @@
 #include <linux/uaccess.h>
 #include "nbdriver_draw_backend.h"
 #include "nbdriver_draw_inline_plan.h"
+#include "nbdriver_ksym.h"
 
 struct nbdriver_draw_vendor_api nbdriver_draw_vendor;
 static struct module *vendor_owner;
+static int (*draw_copy_from_kernel_nofault)(void *dst, const void *src, size_t size);
 noinline notrace int nbdriver_draw_original_check(struct drm_device *dev, struct drm_atomic_state *state)
 {
     register unsigned long x0 asm("x0") = (unsigned long)dev;
@@ -33,14 +35,15 @@ static int prepare(struct patch *p, void *target, void *replacement, void *stub)
 {
     u32 first, type, stub_type;
     int ret;
-    if (copy_from_kernel_nofault(&first, target, 4))
+    if (!draw_copy_from_kernel_nofault || draw_copy_from_kernel_nofault(&first, target, 4))
     {
         return -EFAULT;
     }
     if (IS_ENABLED(CONFIG_CFI_CLANG))
     {
-        if (copy_from_kernel_nofault(&type, (u8 *)target - 4, 4) ||
-            copy_from_kernel_nofault(&stub_type, (u8 *)stub - 4, 4))
+        if (!draw_copy_from_kernel_nofault ||
+            draw_copy_from_kernel_nofault(&type, (u8 *)target - 4, 4) ||
+            draw_copy_from_kernel_nofault(&stub_type, (u8 *)stub - 4, 4))
         {
             return -EFAULT;
         }
@@ -53,7 +56,7 @@ static int prepare(struct patch *p, void *target, void *replacement, void *stub)
     {
         target = (u8 *)target + 4;
     }
-    if (copy_from_kernel_nofault(&first, target, 4))
+    if (draw_copy_from_kernel_nofault(&first, target, 4))
     {
         return -EFAULT;
     }
@@ -88,6 +91,9 @@ int nbdriver_draw_inline_install(void)
     }
     lookup = (void *)probe.addr;
     unregister_kprobe(&probe);
+    draw_copy_from_kernel_nofault = (void *)nbdriver_ksym_lookup_optional("copy_from_kernel_nofault");
+    if (!draw_copy_from_kernel_nofault)
+        return -ENOENT;
     targets[0] = (void *)lookup("msm_atomic_check");
     targets[1] = (void *)lookup("msm_atomic_commit");
     address_owner = (void *)lookup("__module_address");
