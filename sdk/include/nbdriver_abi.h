@@ -974,7 +974,7 @@ struct nbdriver_draw_glyph {
 };
 struct nbdriver_draw_info {
 	nbdriver_u32 abi, width, height, backend;
-	nbdriver_u32 attached, enabled, blocked;
+	nbdriver_u32 attached, enabled, visible, blocked;
 	nbdriver_s32 last_error;
 	nbdriver_u32 plane, max_commands, max_packet, reserved0;
 	nbdriver_u64 published, accepted, commits, failures;
