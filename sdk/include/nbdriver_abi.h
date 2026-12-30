@@ -6,7 +6,6 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 typedef __u16 nbdriver_u16;
-typedef __u8 nbdriver_u8;
 typedef __u32 nbdriver_u32;
 typedef __s32 nbdriver_s32;
 typedef __u64 nbdriver_u64;
@@ -15,7 +14,6 @@ typedef __s64 nbdriver_s64;
 #include <stdint.h>
 #include <sys/ioctl.h>
 typedef uint16_t nbdriver_u16;
-typedef uint8_t nbdriver_u8;
 typedef uint32_t nbdriver_u32;
 typedef int32_t nbdriver_s32;
 typedef uint64_t nbdriver_u64;
@@ -968,18 +966,12 @@ struct nbdriver_draw_command {
 	nbdriver_u32 thickness, scale;
 	nbdriver_u32 text_offset, text_bytes, reserved[2];
 };
-struct nbdriver_draw_glyph {
-	nbdriver_u32 codepoint, width, height, advance;
-	nbdriver_u8 bits[512];
-};
 struct nbdriver_draw_info {
 	nbdriver_u32 abi, width, height, backend;
 	nbdriver_u32 attached, enabled, blocked;
 	nbdriver_s32 last_error;
-	nbdriver_u32 plane, max_commands, max_packet, reserved0;
-	nbdriver_u64 published, accepted, commits, failures;
-	nbdriver_u64 submitted, rejected;
-	nbdriver_u32 reserved[4];
+	nbdriver_u64 submitted, accepted, rejected;
+	nbdriver_u32 max_commands, max_packet, reserved[4];
 };
 #define NBDRIVER_DRAW_MAGIC 0x3157444EU /* "NWD1", little endian */
 #define NBDRIVER_IOC_DRAW_INFO \
