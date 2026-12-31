@@ -430,6 +430,7 @@ const char *nbdriver_entry_target(void)
 /* ===== BEGIN src/platform/nbdriver_ksym.c ===== */
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/errno.h>
+#include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/string.h>
@@ -511,6 +512,107 @@ noinline unsigned long NBDRIVER_NO_CFI nbdriver_ksym_lookup_optional(const char 
 	if (!name || !name[0] || !nbdriver_lookup_fn)
 		return 0;
 	return nbdriver_lookup_fn(name);
+}
+/* Keep this opt-in: changing every optional symbol lookup would silently
+ * broaden unrelated private-ABI call sites. The touch backend is the caller. */
+struct nbdriver_lto_search {
+	const char *base;
+	size_t length;
+	unsigned long address;
+	bool ambiguous;
+	char name[KSYM_NAME_LEN];
+};
+
+static int nbdriver_lto_match(struct nbdriver_lto_search *search,
+			      const char *name, unsigned long address)
+{
+	const char *suffix;
+	size_t length;
+
+	if (!address || strncmp(name, search->base, search->length))
+		return 0;
+	suffix = name + search->length;
+	if (strncmp(suffix, ".llvm.", 6))
+		return 0;
+	suffix += 6;
+	if (!*suffix)
+		return 0;
+	for (; *suffix; ++suffix)
+		if (*suffix < '0' || *suffix > '9')
+			return 0;
+	length = strlen(name);
+	if (length >= sizeof(search->name))
+		return 0;
+	if (search->address && search->address != address) {
+		search->ambiguous = true;
+		return 1;
+	}
+	search->address = address;
+	memcpy(search->name, name, length + 1);
+	return 0;
+}
+
+/* Headers, rather than uname/version thresholds, select the callback type;
+ * vendor kernels can backport the three-argument iterator independently. */
+static int nbdriver_lto_visit_legacy(void *data, const char *name,
+				     struct module *module, unsigned long address)
+{
+	if (module)
+		return 0;
+	return nbdriver_lto_match(data, name, address);
+}
+static int nbdriver_lto_visit_core(void *data, const char *name,
+				   unsigned long address)
+{
+	return nbdriver_lto_match(data, name, address);
+}
+typedef __typeof__(&kallsyms_on_each_symbol) nbdriver_each_symbol_fn;
+typedef int (*nbdriver_each_legacy_fn)(
+	int (*)(void *, const char *, struct module *, unsigned long), void *);
+typedef int (*nbdriver_each_core_fn)(
+	int (*)(void *, const char *, unsigned long), void *);
+
+noinline unsigned long NBDRIVER_NO_CFI
+nbdriver_ksym_lookup_lto(const char *name, char *resolved, size_t capacity)
+{
+	struct nbdriver_lto_search search = { 0 };
+	nbdriver_each_symbol_fn each;
+	unsigned long address;
+	size_t length;
+	int ret;
+
+	if (!resolved || !capacity)
+		return 0;
+	resolved[0] = '\0';
+	if (!name || !*name)
+		return 0;
+	length = strlen(name);
+	if (length >= capacity || length >= sizeof(search.name))
+		return 0;
+	address = nbdriver_ksym_lookup_optional(name);
+	if (address) {
+		memcpy(resolved, name, length + 1);
+		return address;
+	}
+	each = (nbdriver_each_symbol_fn)
+		nbdriver_ksym_lookup_optional("kallsyms_on_each_symbol");
+	if (!each)
+		return 0;
+	search.base = name;
+	search.length = length;
+	ret = each(_Generic((each),
+		nbdriver_each_legacy_fn: nbdriver_lto_visit_legacy,
+		nbdriver_each_core_fn: nbdriver_lto_visit_core), &search);
+	if (ret || search.ambiguous || !search.address ||
+	    strlen(search.name) >= capacity) {
+		if (search.ambiguous)
+			nbd_warn("stage=touch_symbol symbol=%s reason=ambiguous_lto\n", name);
+		return 0;
+	}
+	memcpy(resolved, search.name, strlen(search.name) + 1);
+	nbd_info("stage=touch_symbol symbol=%s resolved=%s method=unique_lto\n",
+		 name, resolved);
+	return search.address;
 }
 /* ===== END src/platform/nbdriver_ksym.c ===== */
 

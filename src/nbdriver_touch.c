@@ -10,6 +10,7 @@
 #include <linux/input/mt.h>
 #include <linux/jiffies.h>
 #include <linux/kprobes.h>
+#include <linux/kallsyms.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -42,6 +43,8 @@ struct nbdriver_touch_slot_state {
 
 static DEFINE_SPINLOCK(nbdriver_touch_lock);
 static struct kprobe nbdriver_touch_probe;
+static char nbdriver_touch_symbol[KSYM_NAME_LEN];
+static char nbdriver_capture_symbol[KSYM_NAME_LEN];
 static struct input_dev *nbdriver_touch_device;
 static bool nbdriver_touch_multi;
 static bool nbdriver_touch_registered;
@@ -1212,6 +1215,25 @@ u32 nbdriver_touch_features(void)
 		 NBDRIVER_FEATURE_TOUCH_VIRTUAL : 0)) : 0;
 }
 
+/* Preserve ordinary kernels' exact-name probe path. LTO fallback uses the
+ * complete verified name (not the possibly adjusted kprobe instruction PC).
+ * Blacklisted/unsupported exact symbols must not be bypassed via an alias. */
+static int nbdriver_touch_register_probe(struct kprobe *probe,
+					char *resolved, size_t capacity)
+{
+	const char *original = probe->symbol_name;
+	int ret = register_kprobe(probe);
+
+	if (!ret)
+		return 0;
+	if (!nbdriver_ksym_lookup_lto(original, resolved, capacity) ||
+	    !strcmp(original, resolved))
+		return ret;
+	probe->symbol_name = resolved;
+	probe->addr = NULL;
+	return register_kprobe(probe);
+}
+
 int nbdriver_touch_init(void)
 {
 	int ret_handle;
@@ -1228,14 +1250,15 @@ int nbdriver_touch_init(void)
 		.symbol_name = "input_handle_event",
 		.pre_handler = nbdriver_touch_pre,
 	};
-	ret_handle = register_kprobe(&nbdriver_touch_probe);
+	ret_handle = nbdriver_touch_register_probe(&nbdriver_touch_probe,
+		nbdriver_touch_symbol, sizeof(nbdriver_touch_symbol));
 	if (!ret_handle) {
 		nbdriver_touch_backend = "input_handle_event";
 		/* kprobe.addr may be adjusted past a landing instruction. Resolve
 		 * the canonical callable entry, not the probe's instruction site. */
 		nbdriver_touch_handle_event =
 			(nbdriver_input_handle_event_fn)
-			nbdriver_ksym_lookup_optional("input_handle_event");
+			nbdriver_ksym_lookup_optional(nbdriver_touch_probe.symbol_name);
 	} else {
 		nbdriver_touch_probe = (struct kprobe) {
 			.symbol_name = "input_event",
@@ -1255,10 +1278,11 @@ int nbdriver_touch_init(void)
 		.symbol_name = "input_pass_values",
 		.pre_handler = nbdriver_capture_pre,
 	};
-	ret_event = register_kprobe(&nbdriver_capture_probe);
+	ret_event = nbdriver_touch_register_probe(&nbdriver_capture_probe,
+		nbdriver_capture_symbol, sizeof(nbdriver_capture_symbol));
     if (!ret_event) {
         nbdriver_capture_pass_values = (nbdriver_pass_values_fn)
-            nbdriver_ksym_lookup_optional("input_pass_values");
+            nbdriver_ksym_lookup_optional(nbdriver_capture_probe.symbol_name);
         if (!nbdriver_capture_pass_values || !nbdriver_touch_handle_event) {
             unregister_kprobe(&nbdriver_capture_probe);
             nbdriver_capture_pass_values = NULL;

@@ -16,4 +16,10 @@ void nbdriver_ksym_exit(void);
 unsigned long nbdriver_ksym_lookup(const char *name);
 unsigned long nbdriver_ksym_lookup_optional(const char *name);
 
+/* Touch-only compatibility: exact symbol first, then a unique decimal LLVM
+ * local-symbol suffix. Never accept clones, jump tables or ambiguous bodies.
+ * resolved must remain alive while a kprobe uses it as symbol_name. */
+unsigned long nbdriver_ksym_lookup_lto(const char *name, char *resolved,
+				     size_t capacity);
+
 #endif /* NBDRIVER_KSYM_H */
