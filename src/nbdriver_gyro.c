@@ -11,6 +11,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/jiffies.h>
+#include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -76,6 +77,7 @@ static atomic64_t gyro_copy_failures = ATOMIC64_INIT(0);
 static struct kretprobe gyro_probe;
 static bool gyro_available;
 static const struct file_operations *gyro_socket_file_ops;
+static char gyro_socket_file_ops_name[KSYM_NAME_LEN];
 static __typeof__(&iov_iter_advance) gyro_iov_advance;
 
 static noinline void NBDRIVER_NO_CFI
@@ -414,11 +416,14 @@ void nbdriver_gyro_init(void)
         return;
     }
     gyro_socket_file_ops = (const struct file_operations *)
-        nbdriver_ksym_lookup_optional("socket_file_ops");
+        nbdriver_ksym_lookup_lto("socket_file_ops", gyro_socket_file_ops_name,
+                                 sizeof(gyro_socket_file_ops_name));
     if (!gyro_socket_file_ops) {
         nbd_warn("stage=gyro status=unavailable reason=socket_file_ops_missing\n");
         return;
     }
+    nbd_info("stage=gyro symbol=socket_file_ops resolved=%s\n",
+             gyro_socket_file_ops_name);
     gyro_buffers = kvcalloc(GYRO_ACTIVE, sizeof(*gyro_buffers), GFP_KERNEL);
     if (!gyro_buffers) { nbd_warn("stage=gyro status=unavailable error=%d\n", -ENOMEM); return; }
     gyro_probe = (struct kretprobe){

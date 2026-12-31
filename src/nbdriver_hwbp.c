@@ -904,7 +904,10 @@ static bool hwb_handler_name(const char *name, const char *base)
     if (strncmp(name, base, length)) return false;
     suffix = name + length;
     if (!*suffix || !strcmp(suffix, ".cfi_jt")) return true;
-    if (*suffix++ != '$') return false;
+    /* Clang kernels use both $<hash> and .<hash> local aliases. The
+     * target device exposes the latter for the native debug dispatch table. */
+    if (*suffix != '$' && *suffix != '.') return false;
+    ++suffix;
     for (i = 0; i < 32; ++i)
         if (!((suffix[i] >= '0' && suffix[i] <= '9') ||
               (suffix[i] >= 'a' && suffix[i] <= 'f'))) return false;
